@@ -28,6 +28,13 @@ type shmBuf struct {
 	busy bool
 }
 
+type shmPool struct {
+	fd   int
+	data []byte
+	bufs []*shmBuf
+	w, h int
+}
+
 type wlCanvas struct {
 	data    []byte
 	stride  int
@@ -36,6 +43,8 @@ type wlCanvas struct {
 }
 
 type viewWayland struct {
+	video video
+
 	display    *wl.Display
 	compositor wl.Compositor
 	shm        wl.Shm
@@ -71,12 +80,20 @@ type viewWayland struct {
 	useXBGR   bool
 	format    wl.ShmFormat
 
-	poolFd   int
-	poolData []byte
-	bufs     []*shmBuf
-	current  *shmBuf
-	bufW     int
-	bufH     int
+	pool shmPool
+
+	subcomp       wl.Subcompositor
+	hasSubcomp    bool
+	viewporter    wp.Viewporter
+	hasViewporter bool
+	vpool         shmPool
+	vsurf         wl.Surface
+	vsub          wl.Subsurface
+	vport         wp.Viewport
+	hasVSurf      bool
+	vShown        bool
+	vRect         image.Rectangle
+	fresh         bool
 
 	bg        color.RGBA
 	textColor color.RGBA
@@ -186,6 +203,12 @@ func newWayland(opts Options) (*viewWayland, error) {
 			case "xdg_toplevel_icon_manager_v1":
 				v.iconManager = xdg.ToplevelIconManagerV1(self.Bind(name, &xdg.ToplevelIconManagerV1Interface, version))
 				v.hasIconMgr = true
+			case "wl_subcompositor":
+				v.subcomp = wl.Subcompositor(self.Bind(name, &wl.SubcompositorInterface, version))
+				v.hasSubcomp = true
+			case "wp_viewporter":
+				v.viewporter = wp.Viewporter(self.Bind(name, &wp.ViewporterInterface, version))
+				v.hasViewporter = true
 			case "wp_cursor_shape_manager_v1":
 				v.cursorMgr = wp.CursorShapeManagerV1(self.Bind(name, &wp.CursorShapeManagerV1Interface, version))
 				v.hasCursorMgr = true
@@ -287,6 +310,11 @@ func (v *viewWayland) Present(ctx context.Context, img image.Image) error {
 	return v.show(ctx, img, func() bool { return !v.frameWait })
 }
 
+// PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
+func (v *viewWayland) PresentFrame(ctx context.Context, f *Frame) error {
+	return v.Present(ctx, f)
+}
+
 func (v *viewWayland) show(ctx context.Context, img image.Image, done func() bool) error {
 	b := img.Bounds()
 	v.imgWidth = b.Dx()
@@ -294,6 +322,7 @@ func (v *viewWayland) show(ctx context.Context, img image.Image, done func() boo
 	v.image = img
 
 	if v.configured {
+		v.fresh = true
 		if err := v.render(); err != nil {
 			return err
 		}
@@ -351,42 +380,115 @@ func (v *viewWayland) dispatch(ctx context.Context) error {
 }
 
 func (v *viewWayland) render() error {
+	fresh := v.fresh
+	v.fresh = false
+
 	w, h := v.winWidth, v.winHeight
 	if w <= 0 || h <= 0 || v.image == nil {
 		return nil
 	}
 
-	if err := v.ensurePool(w, h); err != nil {
-		return err
+	r := layout(w, h, v.contentTop(), v.image)
+	f, video := v.image.(*Frame)
+	video = video && v.hasSubcomp && v.hasViewporter && !r.Empty() && f.YCbCr != nil
+
+	if video {
+		if err := v.renderVideo(f, r); err != nil {
+			return err
+		}
+	} else {
+		v.hideVideo()
 	}
 
-	b := v.acquire()
-	if b == nil {
-		return nil
+	if !video || !fresh || v.vRect != r || v.pool.w != w || v.pool.h != h {
+		if err := v.pool.ensure(v.shm, w, h, v.format); err != nil {
+			return err
+		}
+
+		b := v.pool.acquire()
+		if b == nil {
+			return nil
+		}
+
+		fillAround(b.data, w, h, r, v.bgPixel())
+		if video {
+			v.vRect = r
+		} else {
+			blitImage(b.data, w, r, v.image, !v.useXBGR, &v.video)
+		}
+		if v.hasTitleBar() {
+			v.drawWindowBar(b.data, w)
+		}
+
+		b.busy = true
+
+		v.surface.Attach(b.wl, 0, 0)
+		v.surface.DamageBuffer(0, 0, int32(w), int32(h))
 	}
 
-	ib := v.image.Bounds()
-	r := placeImage(w, h, v.contentTop(), ib.Dx(), ib.Dy())
-
-	fillAround(b.data, w, h, r, v.bgPixel())
-	blitImage(b.data, w, r, v.image, !v.useXBGR)
-	if v.hasTitleBar() {
-		v.drawWindowBar(b.data, w)
-	}
-
-	b.busy = true
-	v.current = b
-
-	v.surface.Attach(b.wl, 0, 0)
-	v.surface.DamageBuffer(0, 0, int32(w), int32(h))
-	if v.frameWait && !v.frameCb {
-		v.frameCb = true
-		cb := v.surface.Frame()
-		cb.SetListener(wl.CallbackListener{Done: v.onFrame}, nil)
+	if !video {
+		v.requestFrame(v.surface)
 	}
 	v.surface.Commit()
 
 	return v.display.Flush()
+}
+
+func (v *viewWayland) requestFrame(s wl.Surface) {
+	if v.frameWait && !v.frameCb {
+		v.frameCb = true
+		cb := s.Frame()
+		cb.SetListener(wl.CallbackListener{Done: v.onFrame}, nil)
+	}
+}
+
+// renderVideo converts f at its own size into the video subsurface, which the compositor scales to r.
+func (v *viewWayland) renderVideo(f *Frame, r image.Rectangle) error {
+	sw, sh := f.Rect.Dx(), f.Rect.Dy()
+
+	if !v.hasVSurf {
+		v.vsurf = v.compositor.CreateSurface()
+		v.vsub = v.subcomp.GetSubsurface(v.vsurf, v.surface)
+		region := v.compositor.CreateRegion()
+		v.vsurf.SetInputRegion(region)
+		region.Destroy()
+		v.vport = v.viewporter.GetViewport(v.vsurf)
+		v.hasVSurf = true
+	}
+
+	if err := v.vpool.ensure(v.shm, sw, sh, v.format); err != nil {
+		return err
+	}
+
+	b := v.vpool.acquire()
+	if b == nil {
+		return nil
+	}
+
+	blitImage(b.data, sw, image.Rect(0, 0, sw, sh), f, !v.useXBGR, &v.video)
+	b.busy = true
+
+	v.vsub.SetPosition(int32(r.Min.X), int32(r.Min.Y))
+	v.vport.SetDestination(int32(r.Dx()), int32(r.Dy()))
+	v.vsurf.Attach(b.wl, 0, 0)
+	v.vsurf.DamageBuffer(0, 0, int32(sw), int32(sh))
+	v.requestFrame(v.vsurf)
+	v.vsurf.Commit()
+	v.vShown = true
+
+	return nil
+}
+
+func (v *viewWayland) hideVideo() {
+	if !v.vShown {
+		return
+	}
+
+	v.vsurf.Attach(wl.Buffer{}, 0, 0)
+	v.vsurf.Commit()
+	v.vShown = false
+	v.frameCb = false
+	v.vRect = image.Rectangle{}
 }
 
 func (v *viewWayland) onFrame(_ any, _ wl.Callback, _ uint32) error {
@@ -431,12 +533,12 @@ func (c *wlCanvas) Set(x, y int, clr color.Color) {
 	}
 }
 
-func (v *viewWayland) ensurePool(w, h int) error {
-	if v.bufs != nil && v.bufW == w && v.bufH == h {
+func (p *shmPool) ensure(shm wl.Shm, w, h int, format wl.ShmFormat) error {
+	if p.bufs != nil && p.w == w && p.h == h {
 		return nil
 	}
 
-	v.destroyPool()
+	p.destroy()
 
 	stride := w * 4
 	frame := stride * h
@@ -458,11 +560,11 @@ func (v *viewWayland) ensurePool(w, h int) error {
 		return fmt.Errorf("cannot map anon file: %w", err)
 	}
 
-	pool := v.shm.CreatePool(fd, int32(total))
-	v.bufs = make([]*shmBuf, 0, nbuf)
+	pool := shm.CreatePool(fd, int32(total))
+	p.bufs = make([]*shmBuf, 0, nbuf)
 	for i := 0; i < nbuf; i++ {
 		sb := &shmBuf{
-			wl:   pool.CreateBuffer(int32(i*frame), int32(w), int32(h), int32(stride), v.format),
+			wl:   pool.CreateBuffer(int32(i*frame), int32(w), int32(h), int32(stride), format),
 			data: data[i*frame : (i+1)*frame],
 		}
 		sb.wl.SetListener(wl.BufferListener{
@@ -471,44 +573,43 @@ func (v *viewWayland) ensurePool(w, h int) error {
 				return nil
 			},
 		}, nil)
-		v.bufs = append(v.bufs, sb)
+		p.bufs = append(p.bufs, sb)
 	}
 	pool.Destroy()
 
-	v.poolFd = fd
-	v.poolData = data
-	v.bufW = w
-	v.bufH = h
+	p.fd = fd
+	p.data = data
+	p.w = w
+	p.h = h
 
 	return nil
 }
 
-func (v *viewWayland) destroyPool() {
-	for _, b := range v.bufs {
+func (p *shmPool) destroy() {
+	for _, b := range p.bufs {
 		b.wl.Destroy()
 	}
-	v.bufs = nil
-	v.current = nil
+	p.bufs = nil
 
-	if v.poolData != nil {
-		_ = unix.Munmap(v.poolData)
-		v.poolData = nil
+	if p.data != nil {
+		_ = unix.Munmap(p.data)
+		p.data = nil
 	}
-	if v.poolFd != 0 {
-		_ = unix.Close(v.poolFd)
-		v.poolFd = 0
+	if p.fd != 0 {
+		_ = unix.Close(p.fd)
+		p.fd = 0
 	}
-	v.bufW, v.bufH = 0, 0
+	p.w, p.h = 0, 0
 }
 
-func (v *viewWayland) acquire() *shmBuf {
-	for _, b := range v.bufs {
+func (p *shmPool) acquire() *shmBuf {
+	for _, b := range p.bufs {
 		if !b.busy {
 			return b
 		}
 	}
-	if len(v.bufs) > 0 {
-		return v.bufs[0]
+	if len(p.bufs) > 0 {
+		return p.bufs[0]
 	}
 
 	return nil
@@ -944,7 +1045,14 @@ func (v *viewWayland) Close() error {
 	}
 
 	v.destroyIcon()
-	v.destroyPool()
+	if v.hasVSurf {
+		v.vport.Destroy()
+		v.vsub.Destroy()
+		v.vsurf.Destroy()
+		v.hasVSurf, v.vShown = false, false
+	}
+	v.pool.destroy()
+	v.vpool.destroy()
 
 	err := v.display.Close()
 	v.display = nil
@@ -963,20 +1071,20 @@ func (v *viewWayland) Clear() {
 		return
 	}
 
-	if err := v.ensurePool(w, h); err != nil {
+	if err := v.pool.ensure(v.shm, w, h, v.format); err != nil {
 		return
 	}
 
-	b := v.acquire()
+	b := v.pool.acquire()
 	if b == nil {
 		return
 	}
 
 	v.image = nil
+	v.hideVideo()
 	fillPixels(b.data, v.bgPixel())
 
 	b.busy = true
-	v.current = b
 
 	v.surface.Attach(b.wl, 0, 0)
 	v.surface.DamageBuffer(0, 0, int32(w), int32(h))

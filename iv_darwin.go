@@ -37,6 +37,7 @@ const (
 	nsBackingStoreBuffered               = 2
 
 	nsImageScaleNone   = 2
+	nsImageScaleFit    = 3
 	nsImageAlignCenter = 0
 	nsImageCacheNever  = 3
 
@@ -250,6 +251,9 @@ func (v *View) screenNumber() uint32 {
 
 // View type.
 type View struct {
+	video   video
+	scaling int
+
 	app       objc.ID
 	window    objc.ID
 	imageView objc.ID
@@ -360,6 +364,7 @@ func New(args ...any) (*View, error) {
 
 	v.imageView = objc.ID(objc.GetClass("NSImageView")).Send(selAlloc).Send(selInit)
 	v.imageView.Send(selSetImageScaling, nsImageScaleNone)
+	v.scaling = nsImageScaleNone
 	v.imageView.Send(selSetImageAlignment, nsImageAlignCenter)
 	v.window.Send(selSetContentView, v.imageView)
 
@@ -551,6 +556,11 @@ func modifierFlag(keyCode int) uint {
 	return 0
 }
 
+// PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
+func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
+	return v.Present(ctx, f)
+}
+
 func (v *View) setImage(img image.Image) {
 	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
 	defer pool.Send(selDrain)
@@ -562,9 +572,19 @@ func (v *View) setImage(img image.Image) {
 	rep = rep.Send(selInitBitmap, uintptr(0), w, h, 8, 4, true, false, v.deviceRGB, w*4, 32)
 
 	data := objc.Send[unsafe.Pointer](rep, selBitmapData)
-	blitImage(unsafe.Slice((*byte)(data), w*h*4), w, image.Rect(0, 0, w, h), img, false)
+	blitImage(unsafe.Slice((*byte)(data), w*h*4), w, image.Rect(0, 0, w, h), img, false, &v.video)
 
 	size := NSSize{Width: float64(w) / v.scale, Height: float64(h) / v.scale}
+	scaling := nsImageScaleNone
+	if f, ok := img.(*Frame); ok {
+		dw, dh := f.displaySize()
+		size = NSSize{Width: float64(dw) / v.scale, Height: float64(dh) / v.scale}
+		scaling = nsImageScaleFit
+	}
+	if scaling != v.scaling {
+		v.imageView.Send(selSetImageScaling, scaling)
+		v.scaling = scaling
+	}
 	nsImage := objc.ID(objc.GetClass("NSImage")).Send(selAlloc).Send(selInitWithSize, size)
 	nsImage.Send(selSetCacheMode, nsImageCacheNever)
 	nsImage.Send(selAddRepresentation, rep)

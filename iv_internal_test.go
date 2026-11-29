@@ -3,7 +3,10 @@ package iv
 import (
 	"image"
 	"image/color"
+	"math"
 	"testing"
+
+	"github.com/gen2brain/iv/internal/ycbcr"
 )
 
 func TestParseHexColor(t *testing.T) {
@@ -116,7 +119,7 @@ func TestComposeFrame(t *testing.T) {
 
 			r := placeImage(c.w, c.h, c.top, c.iw, c.ih)
 			fillAround(data, c.w, c.h, r, bg)
-			blitImage(data, c.w, r, src, bgra)
+			blitImage(data, c.w, r, src, bgra, nil)
 
 			for y := 0; y < c.h; y++ {
 				for x := 0; x < c.w; x++ {
@@ -175,7 +178,7 @@ func TestBlitImageSources(t *testing.T) {
 		for _, bgra := range []bool{false, true} {
 			r := placeImage(w, h, 3, b.Dx(), b.Dy())
 			dst := make([]byte, w*h*4)
-			blitImage(dst, w, r, src, bgra)
+			blitImage(dst, w, r, src, bgra, nil)
 
 			for y := 0; y < r.Dy(); y++ {
 				for x := 0; x < r.Dx(); x++ {
@@ -187,6 +190,202 @@ func TestBlitImageSources(t *testing.T) {
 					if got := [4]byte(dst[o:]); got != want {
 						t.Fatalf("source %d (%T %v) bgra=%v: pixel %d,%d = %v, want %v", i, src, b, bgra, x, y, got, want)
 					}
+				}
+			}
+		}
+	}
+}
+
+func TestFitImage(t *testing.T) {
+	cases := []struct {
+		w, h, top, dw, dh int
+		want              image.Rectangle
+	}{
+		{100, 80, 0, 100, 80, image.Rect(0, 0, 100, 80)},
+		{100, 80, 0, 50, 40, image.Rect(0, 0, 100, 80)},
+		{100, 80, 0, 16, 9, image.Rect(0, 12, 100, 68)},
+		{100, 80, 0, 4, 8, image.Rect(30, 0, 70, 80)},
+		{100, 80, 20, 16, 9, image.Rect(0, 22, 100, 78)},
+		{101, 81, 0, 1, 1, image.Rect(10, 0, 91, 81)},
+		{100, 80, 0, 1000, 1, image.Rect(0, 39, 100, 40)},
+		{100, 80, 0, 3, 2, image.Rect(0, 6, 100, 73)},
+		{80, 100, 0, 2, 3, image.Rect(6, 0, 73, 100)},
+		{100, 80, 0, 0, 0, image.Rectangle{}},
+		{100, 10, 20, 4, 3, image.Rectangle{}},
+	}
+
+	for _, c := range cases {
+		if got := fitImage(c.w, c.h, c.top, c.dw, c.dh); got != c.want {
+			t.Errorf("fitImage(%d,%d,%d,%d,%d) = %v, want %v", c.w, c.h, c.top, c.dw, c.dh, got, c.want)
+		}
+	}
+}
+
+func testFrame(ratio image.YCbCrSubsampleRatio) *image.YCbCr {
+	full := image.NewYCbCr(image.Rect(0, 0, 37, 21), ratio)
+	for i := range full.Y {
+		full.Y[i] = byte(i*7 + 3)
+	}
+	for i := range full.Cb {
+		full.Cb[i], full.Cr[i] = byte(i*13+1), byte(255-i*29)
+	}
+
+	return full.SubImage(image.Rect(3, 5, 34, 20)).(*image.YCbCr)
+}
+
+func TestFrameNative(t *testing.T) {
+	osd := image.NewAlpha(image.Rect(0, 8, 40, 12))
+	for i := range osd.Pix {
+		osd.Pix[i] = byte(i * 37)
+	}
+
+	var vs video
+	for _, ratio := range []image.YCbCrSubsampleRatio{
+		image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420,
+		image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411,
+	} {
+		for _, mat := range []int{601, 709, 2020} {
+			for _, full := range []bool{false, true} {
+				for _, o := range []*image.Alpha{nil, osd} {
+					src := testFrame(ratio)
+					f := &Frame{YCbCr: src, Matrix: mat, FullRange: full, OSD: o}
+					m := ycbcr.NewMatrix(mat, full)
+					b := src.Bounds()
+
+					const w, h = 40, 30
+					r := layout(w, h, 0, f)
+					if r.Dx() != b.Dx() || r.Dy() != b.Dy() {
+						r = placeImage(w, h, 0, b.Dx(), b.Dy())
+					}
+					dst := make([]byte, w*h*4)
+					blitImage(dst, w, r, f, true, &vs)
+
+					for y := b.Min.Y; y < b.Max.Y; y++ {
+						for x := b.Min.X; x < b.Max.X; x++ {
+							c := src.YCbCrAt(x, y)
+							yy := c.Y
+							if o != nil {
+								yy += byte((int(255-yy)*int(o.AlphaAt(x, y).A) + 127) / 255)
+							}
+							want := make([]byte, 4)
+							m.Row(want, []byte{yy}, []byte{c.Cb}, []byte{c.Cr}, true)
+							off := ((r.Min.Y+y-b.Min.Y)*w + r.Min.X + x - b.Min.X) * 4
+							if got := dst[off : off+4]; string(got) != string(want) {
+								t.Fatalf("%v %d full=%v osd=%v: pixel %d,%d = %v, want %v", ratio, mat, full, o != nil, x, y, got, want)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestFrameScaled(t *testing.T) {
+	src := testFrame(image.YCbCrSubsampleRatio420)
+	b := src.Bounds()
+	m := ycbcr.NewMatrix(709, false)
+
+	ref := make([]byte, b.Dx()*b.Dy()*4)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := src.YCbCrAt(x, y)
+			o := ((y-b.Min.Y)*b.Dx() + x - b.Min.X) * 4
+			m.Row(ref[o:o+4], []byte{c.Y}, []byte{c.Cb}, []byte{c.Cr}, false)
+		}
+	}
+
+	weights := func(dst, src int) [][]float64 {
+		scale := float64(src) / float64(dst)
+		support := max(1, scale)
+		out := make([][]float64, dst)
+		for i := range out {
+			out[i] = make([]float64, src)
+			center := (float64(i)+0.5)*scale - 0.5
+			var sum float64
+			for j := int(math.Floor(center-support)) + 1; j <= int(math.Floor(center+support)); j++ {
+				v := max(0, 1-math.Abs(float64(j)-center)/support)
+				out[i][min(max(j, 0), src-1)] += v
+				sum += v
+			}
+			for j := range out[i] {
+				out[i][j] /= sum
+			}
+		}
+
+		return out
+	}
+
+	for _, c := range []struct{ w, h, top, dw, dh int }{
+		{80, 60, 0, 0, 0},
+		{17, 40, 0, 0, 0},
+		{64, 48, 6, 0, 0},
+		{50, 50, 0, 62, 15},
+		{200, 120, 0, 0, 0},
+		{31, 60, 0, 31, 30},
+		{90, 40, 0, 62, 0},
+	} {
+		f := &Frame{YCbCr: src, Matrix: 709, Width: c.dw, Height: c.dh}
+		r := layout(c.w, c.h, c.top, f)
+		dw, dh := f.displaySize()
+		if r != fitImage(c.w, c.h, c.top, dw, dh) || r.Empty() {
+			t.Fatalf("%+v: layout = %v", c, r)
+		}
+
+		dst := make([]byte, c.w*c.h*4)
+		var vs video
+		blitImage(dst, c.w, r, f, false, &vs)
+
+		hw, vw := weights(r.Dx(), b.Dx()), weights(r.Dy(), b.Dy())
+		for y := range r.Dy() {
+			for x := range r.Dx() {
+				for ch := range 4 {
+					var acc float64
+					for sy, wy := range vw[y] {
+						for sx, wx := range hw[x] {
+							acc += wy * wx * float64(ref[(sy*b.Dx()+sx)*4+ch])
+						}
+					}
+					got := dst[((r.Min.Y+y)*c.w+r.Min.X+x)*4+ch]
+					if d := math.Abs(float64(got) - acc); d > 2 {
+						t.Fatalf("%+v: pixel %d,%d ch%d = %d, want %.1f", c, x, y, ch, got, acc)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestBarRects(t *testing.T) {
+	for _, c := range []struct {
+		w, h int
+		r    image.Rectangle
+	}{
+		{40, 30, image.Rect(5, 7, 30, 20)},
+		{40, 30, image.Rect(0, 0, 40, 30)},
+		{40, 30, image.Rect(0, 5, 40, 25)},
+		{40, 30, image.Rect(10, 0, 30, 30)},
+		{40, 30, image.Rectangle{}},
+	} {
+		covered := make([]int, c.w*c.h)
+		for _, b := range barRects(c.w, c.h, c.r) {
+			if b.Empty() {
+				t.Fatalf("%v: empty bar %v", c.r, b)
+			}
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					covered[y*c.w+x]++
+				}
+			}
+		}
+		for y := range c.h {
+			for x := range c.w {
+				want := 1
+				if image.Pt(x, y).In(c.r) {
+					want = 0
+				}
+				if covered[y*c.w+x] != want {
+					t.Fatalf("%v: pixel %d,%d covered %d times, want %d", c.r, x, y, covered[y*c.w+x], want)
 				}
 			}
 		}

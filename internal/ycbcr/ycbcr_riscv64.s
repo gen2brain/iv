@@ -9,17 +9,20 @@
 	MOV cr+24(FP), X13;  \
 	MOV n+32(FP), X14;   \
 	MOV X14, X29;        \
+	MOV m+40(FP), X7;    \
+	MOVW 0(X7), X21;     \
+	MOVW 4(X7), X17;     \
+	MOVW 8(X7), X18;     \
+	MOVW 12(X7), X19;    \
+	MOVW 16(X7), X20;    \
+	MOVW 20(X7), X24;    \
 	MOV $-128, X16;      \
-	MOV $91881, X17;     \
-	MOV $-22554, X18;    \
-	MOV $-46802, X19;    \
-	MOV $116130, X20;    \
-	MOV $65793, X21;     \
 	MOV $255, X22;       \
 	MOV $257, X23
 
 #define CONVERT(RD, BD) \
 	VMULVX    X21, V8, V8;       \
+	VADDVX    X24, V8, V8;       \
 	VADDVX    X16, V12, V12;     \
 	VADDVX    X16, V16, V16;     \
 	VMVVV     V8, V20;           \
@@ -73,7 +76,7 @@ loop:                                         \
 	NEXT;                                     \
 	BNEZ     X14, loop;                       \
 done:                                         \
-	MOV X29, ret+40(FP);                      \
+	MOV X29, ret+48(FP);                      \
 	RET
 
 #define KERNEL2(RD, BD, loop, done) \
@@ -102,21 +105,21 @@ loop:                                         \
 	NEXT;                                     \
 	BNEZ     X14, loop;                       \
 done:                                         \
-	MOV X29, ret+40(FP);                      \
+	MOV X29, ret+48(FP);                      \
 	RET
 
-// func rgbaRVV(dst, y, cb, cr *byte, n int) int
-TEXT ·rgbaRVV(SB), NOSPLIT, $0-48
+// func rgbaRVV(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·rgbaRVV(SB), NOSPLIT, $0-56
 	KERNEL1(V0, V2, rgbaRVVloop, rgbaRVVdone)
 
-// func bgraRVV(dst, y, cb, cr *byte, n int) int
-TEXT ·bgraRVV(SB), NOSPLIT, $0-48
+// func bgraRVV(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·bgraRVV(SB), NOSPLIT, $0-56
 	KERNEL1(V2, V0, bgraRVVloop, bgraRVVdone)
 
-// func rgba2RVV(dst, y, cb, cr *byte, n int) int
-TEXT ·rgba2RVV(SB), NOSPLIT, $0-48
+// func rgba2RVV(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·rgba2RVV(SB), NOSPLIT, $0-56
 	KERNEL2(V0, V2, rgba2RVVloop, rgba2RVVdone)
 
-// func bgra2RVV(dst, y, cb, cr *byte, n int) int
-TEXT ·bgra2RVV(SB), NOSPLIT, $0-48
+// func bgra2RVV(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·bgra2RVV(SB), NOSPLIT, $0-56
 	KERNEL2(V2, V0, bgra2RVVloop, bgra2RVVdone)

@@ -3,11 +3,14 @@ package iv
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
+	"math"
 	"runtime"
+	"sync"
 
 	"github.com/gen2brain/iv/internal/swizzle"
 	"github.com/gen2brain/iv/internal/ycbcr"
@@ -36,6 +39,7 @@ type Viewer interface {
 	Driver() string
 	Display(ctx context.Context, img image.Image, args ...any) error
 	Present(ctx context.Context, img image.Image) error
+	PresentFrame(ctx context.Context, f *Frame) error
 	ToggleFullscreen() error
 	Fullscreen() bool
 	Maximize() error
@@ -59,6 +63,28 @@ type Viewer interface {
 	SetResizeHandler(handler ResizeHandler)
 	SetCreatedHandler(handler CreatedHandler)
 	SetClosedHandler(handler ClosedHandler)
+}
+
+// Frame is a YCbCr video frame and how to show it; it must stay unchanged until the next frame or image.
+type Frame struct {
+	*image.YCbCr
+
+	// Matrix is 601, 709 or 2020.
+	Matrix int
+	// FullRange is set for full range samples.
+	FullRange bool
+	// Width and Height are the display size for the aspect ratio, zero for the picture size.
+	Width, Height int
+	// OSD brightens luma under its alpha, in picture coordinates.
+	OSD *image.Alpha
+}
+
+func (f *Frame) displaySize() (int, int) {
+	if f.Width > 0 && f.Height > 0 {
+		return f.Width, f.Height
+	}
+
+	return f.Rect.Dx(), f.Rect.Dy()
 }
 
 // KeyPressHandler function.
@@ -165,13 +191,48 @@ func placeImage(w, h, top, iw, ih int) image.Rectangle {
 	return image.Rect(dx, dy, min(dx+iw, w), min(dy+ih, h))
 }
 
-// blitImage copies src into r of a w-wide buffer.
-func blitImage(dst []byte, w int, r image.Rectangle, src image.Image, bgra bool) {
+// fitImage fits a dw x dh display size in the area from row top to h of a w-wide buffer, keeping the aspect ratio.
+func fitImage(w, h, top, dw, dh int) image.Rectangle {
+	ah := h - top
+	if w <= 0 || ah <= 0 || dw <= 0 || dh <= 0 {
+		return image.Rectangle{}
+	}
+
+	fw, fh := w, max((w*dh+dw/2)/dw, 1)
+	if fh > ah {
+		fw, fh = max((ah*dw+dh/2)/dh, 1), ah
+	}
+
+	dx, dy := (w-fw)/2, top+(ah-fh)/2
+
+	return image.Rect(dx, dy, dx+fw, dy+fh)
+}
+
+// layout returns where img goes in the area from row top to h of a w-wide buffer.
+func layout(w, h, top int, img image.Image) image.Rectangle {
+	if f, ok := img.(*Frame); ok {
+		dw, dh := f.displaySize()
+
+		return fitImage(w, h, top, dw, dh)
+	}
+
+	b := img.Bounds()
+
+	return placeImage(w, h, top, b.Dx(), b.Dy())
+}
+
+// blitImage copies src into r of a w-wide buffer, scaling a Frame to r with vs.
+func blitImage(dst []byte, w int, r image.Rectangle, src image.Image, bgra bool, vs *video) {
 	switch s := src.(type) {
+	case *Frame:
+		if vs == nil {
+			vs = &video{}
+		}
+		vs.blit(dst, w, r, s, bgra)
 	case *image.RGBA:
 		blitRGBA(dst, w, r, s, bgra)
 	case *image.YCbCr:
-		blitYCbCr(dst, w, r, s, bgra)
+		blitYCbCr(dst, w, r, s, &ycbcr.Std, nil, nil, bgra)
 	default:
 		blitRGBA(dst, w, r, imageToRGBA(src), bgra)
 	}
@@ -190,7 +251,7 @@ func blitRGBA(dst []byte, w int, r image.Rectangle, src *image.RGBA, bgra bool) 
 	}
 }
 
-func blitYCbCr(dst []byte, w int, r image.Rectangle, src *image.YCbCr, bgra bool) {
+func blitYCbCr(dst []byte, w int, r image.Rectangle, src *image.YCbCr, m *ycbcr.Matrix, osd *image.Alpha, luma []byte, bgra bool) {
 	n := r.Dx()
 	x0 := src.Rect.Min.X
 	for y := 0; y < r.Dy(); y++ {
@@ -199,30 +260,280 @@ func blitYCbCr(dst []byte, w int, r image.Rectangle, src *image.YCbCr, bgra bool
 		row := dst[do : do+n*4]
 		yi := src.YOffset(x0, sy)
 		ys := src.Y[yi : yi+n]
+		if osd != nil {
+			ys = brighten(luma[:n], ys, osd, x0, sy)
+		}
 
 		switch src.SubsampleRatio {
 		case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
 			ci := src.COffset(x0, sy)
-			ycbcr.Row(row, ys, src.Cb[ci:ci+n], src.Cr[ci:ci+n], bgra)
+			m.Row(row, ys, src.Cb[ci:ci+n], src.Cr[ci:ci+n], bgra)
 		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
 			i := 0
 			if x0&1 != 0 && n > 0 {
 				ci := src.COffset(x0, sy)
-				ycbcr.Row(row[:4], ys[:1], src.Cb[ci:ci+1], src.Cr[ci:ci+1], bgra)
+				m.Row(row[:4], ys[:1], src.Cb[ci:ci+1], src.Cr[ci:ci+1], bgra)
 				i = 1
 			}
-			if m := n - i; m > 0 {
+			if k := n - i; k > 0 {
 				ci := src.COffset(x0+i, sy)
-				c := (m + 1) / 2
-				ycbcr.Row2(row[4*i:], ys[i:], src.Cb[ci:ci+c], src.Cr[ci:ci+c], bgra)
+				c := (k + 1) / 2
+				m.Row2(row[4*i:], ys[i:], src.Cb[ci:ci+c], src.Cr[ci:ci+c], bgra)
 			}
 		default:
 			for i := 0; i < n; i++ {
 				ci := src.COffset(x0+i, sy)
-				ycbcr.Row(row[4*i:4*i+4], ys[i:i+1], src.Cb[ci:ci+1], src.Cr[ci:ci+1], bgra)
+				m.Row(row[4*i:4*i+4], ys[i:i+1], src.Cb[ci:ci+1], src.Cr[ci:ci+1], bgra)
 			}
 		}
 	}
+}
+
+// brighten returns the luma row of n samples from x0 on line sy, lifted towards white under osd.
+func brighten(dst, ys []byte, osd *image.Alpha, x0, sy int) []byte {
+	if sy < osd.Rect.Min.Y || sy >= osd.Rect.Max.Y {
+		return ys
+	}
+
+	lo, hi := max(osd.Rect.Min.X, x0), min(osd.Rect.Max.X, x0+len(ys))
+	if lo >= hi {
+		return ys
+	}
+
+	copy(dst, ys)
+	a := osd.Pix[osd.PixOffset(lo, sy):][:hi-lo]
+	for i, k := range a {
+		if k != 0 {
+			p := &dst[lo-x0+i]
+			*p += byte((int(255-*p)*int(k) + 127) / 255)
+		}
+	}
+
+	return dst
+}
+
+// video converts and scales frames for one view.
+type video struct {
+	key  [2]int
+	m    ycbcr.Matrix
+	luma []byte
+	src  []byte
+	sc   scaler
+}
+
+func (vs *video) matrix(f *Frame) *ycbcr.Matrix {
+	full := 0
+	if f.FullRange {
+		full = 1
+	}
+
+	if k := [2]int{f.Matrix, full + 1}; vs.key != k {
+		vs.key, vs.m = k, ycbcr.NewMatrix(f.Matrix, f.FullRange)
+	}
+
+	return &vs.m
+}
+
+// blit converts f and scales it into r of a w-wide buffer.
+func (vs *video) blit(dst []byte, w int, r image.Rectangle, f *Frame, bgra bool) {
+	if f.YCbCr == nil || r.Empty() {
+		return
+	}
+
+	sw, sh := f.Rect.Dx(), f.Rect.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+
+	m := vs.matrix(f)
+	if f.OSD != nil && len(vs.luma) < sw {
+		vs.luma = make([]byte, sw)
+	}
+
+	if r.Dx() == sw && r.Dy() == sh {
+		blitYCbCr(dst, w, r, f.YCbCr, m, f.OSD, vs.luma, bgra)
+
+		return
+	}
+
+	if len(vs.src) < sw*sh*4 {
+		vs.src = make([]byte, sw*sh*4)
+	}
+
+	blitYCbCr(vs.src, sw, image.Rect(0, 0, sw, sh), f.YCbCr, m, f.OSD, vs.luma, bgra)
+
+	vs.sc.scale(
+		&image.RGBA{Pix: dst[r.Min.Y*w*4+r.Min.X*4:], Stride: w * 4, Rect: image.Rect(0, 0, r.Dx(), r.Dy())},
+		&image.RGBA{Pix: vs.src, Stride: sw * 4, Rect: image.Rect(0, 0, sw, sh)},
+	)
+}
+
+type axis struct {
+	src, dst int
+	n        int
+	start    []int
+	weights  []uint64
+}
+
+func newAxis(dst, src int) axis {
+	scale := float64(src) / float64(dst)
+	support := max(1, scale)
+	n := min(int(math.Ceil(2*support))+1, src)
+
+	a := axis{src: src, dst: dst, n: n, start: make([]int, dst), weights: make([]uint64, dst*n)}
+	fw := make([]float64, n)
+
+	for i := range dst {
+		center := (float64(i)+0.5)*scale - 0.5
+		first := int(math.Floor(center-support)) + 1
+		start := min(max(first, 0), src-n)
+
+		clear(fw)
+
+		var sum float64
+
+		for j := first; j <= int(math.Floor(center+support)); j++ {
+			v := max(0, 1-math.Abs(float64(j)-center)/support)
+			fw[min(max(j, 0), src-1)-start] += v
+			sum += v
+		}
+
+		w := a.weights[i*n : (i+1)*n]
+
+		var total uint64
+
+		peak := 0
+
+		for k := range n {
+			w[k] = uint64(math.Round(fw[k] / sum * 256))
+			total += w[k]
+
+			if w[k] > w[peak] {
+				peak = k
+			}
+		}
+
+		w[peak] += 256 - total
+		a.start[i] = start
+	}
+
+	return a
+}
+
+// scaler resizes 32-bit images with a separable triangle filter widened when shrinking.
+type scaler struct {
+	h, v axis
+	tmp  []uint64
+	bufs [][]uint64
+}
+
+func spread(p uint32) uint64 {
+	x := uint64(p)
+
+	return (x | x<<24) & 0x00ff00ff00ff00ff
+}
+
+func pack(acc uint64) uint32 {
+	v := (acc + 0x0080008000800080) >> 8 & 0x00ff00ff00ff00ff
+
+	return uint32(v | v>>24)
+}
+
+func (s *scaler) scale(dst, src *image.RGBA) {
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+
+	if s.h.dst != w || s.h.src != sw {
+		s.h = newAxis(w, sw)
+	}
+
+	if s.v.dst != h || s.v.src != sh {
+		s.v = newAxis(h, sh)
+	}
+
+	if len(s.tmp) < w*sh {
+		s.tmp = make([]uint64, w*sh)
+	}
+
+	n, starts, weights, tmp := s.h.n, s.h.start[:w], s.h.weights, s.tmp
+
+	parts := min(runtime.GOMAXPROCS(0), 8)
+	if len(s.bufs) < parts || len(s.bufs[0]) < max(sw, w) {
+		s.bufs = make([][]uint64, parts)
+		for i := range s.bufs {
+			s.bufs[i] = make([]uint64, max(sw, w))
+		}
+	}
+
+	parallel(sh, parts, func(part, y0, y1 int) {
+		row := s.bufs[part][:sw]
+
+		for y := y0; y < y1; y++ {
+			srow := src.Pix[y*src.Stride:][:sw*4]
+			for x := range row {
+				row[x] = spread(binary.LittleEndian.Uint32(srow[4*x:]))
+			}
+
+			trow := tmp[y*w:][:w]
+
+			for x, st := range starts {
+				ws := weights[x*n:][:n]
+				px := row[st:][:n]
+
+				var acc uint64
+
+				for k, wt := range ws {
+					acc += px[k] * wt
+				}
+
+				trow[x] = (acc + 0x0080008000800080) >> 8 & 0x00ff00ff00ff00ff
+			}
+		}
+	})
+
+	vn, vstarts, vweights := s.v.n, s.v.start, s.v.weights
+
+	parallel(h, parts, func(part, y0, y1 int) {
+		acc := s.bufs[part][:w]
+
+		for y := y0; y < y1; y++ {
+			ws := vweights[y*vn:][:vn]
+			first := vstarts[y]
+			drow := dst.Pix[y*dst.Stride:][:w*4]
+
+			clear(acc)
+
+			for k, m := range ws {
+				if m == 0 {
+					continue
+				}
+
+				trow := tmp[(first+k)*w:][:w]
+
+				for x, v := range trow {
+					acc[x] += v * m
+				}
+			}
+
+			for x, v := range acc {
+				binary.LittleEndian.PutUint32(drow[4*x:], pack(v))
+			}
+		}
+	})
+}
+
+func parallel(n, parts int, f func(part, lo, hi int)) {
+	parts = min(parts, max(n/16, 1))
+
+	var wg sync.WaitGroup
+
+	for p := range parts {
+		lo, hi := n*p/parts, n*(p+1)/parts
+
+		wg.Go(func() { f(p, lo, hi) })
+	}
+
+	wg.Wait()
 }
 
 // fillPixels fills a 32-bit buffer with px.
@@ -235,6 +546,27 @@ func fillPixels(data []byte, px [4]byte) {
 	for f := 4; f < len(data); f *= 2 {
 		copy(data[f:], data[:f])
 	}
+}
+
+// barRects returns the parts of a w x h area outside r.
+func barRects(w, h int, r image.Rectangle) []image.Rectangle {
+	if r.Empty() {
+		return []image.Rectangle{image.Rect(0, 0, w, h)}
+	}
+
+	var out []image.Rectangle
+	for _, b := range []image.Rectangle{
+		image.Rect(0, 0, w, r.Min.Y),
+		image.Rect(0, r.Max.Y, w, h),
+		image.Rect(0, r.Min.Y, r.Min.X, r.Max.Y),
+		image.Rect(r.Max.X, r.Min.Y, w, r.Max.Y),
+	} {
+		if !b.Empty() {
+			out = append(out, b)
+		}
+	}
+
+	return out
 }
 
 // fillAround fills a w x h 32-bit buffer with px everywhere outside r.

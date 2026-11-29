@@ -11,18 +11,23 @@ import (
 	"io"
 	"log"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/randr"
+	"github.com/jezek/xgb/render"
 	mshm "github.com/jezek/xgb/shm"
 	"github.com/jezek/xgb/xproto"
+	"github.com/jezek/xgb/xv"
 
 	"github.com/gen2brain/shm"
 )
 
 type viewX11 struct {
+	video video
+
 	xc *xgb.Conn
 	gc xproto.Gcontext
 
@@ -31,14 +36,35 @@ type viewX11 struct {
 
 	events chan xgb.Event
 
-	shmId   int
-	shmSeg  mshm.Seg
-	shmData []byte
-	useShm  bool
+	shm    xshm
+	useShm bool
 
 	bg         color.RGBA
 	buf        []byte
 	bufW, bufH int
+
+	bgGC xproto.Gcontext
+
+	hasRender bool
+	picFormat render.Pictformat
+	winPic    render.Picture
+	vPix      xproto.Pixmap
+	vPic      render.Picture
+	vShm      xshm
+	vW, vH    int
+	vScale    image.Point
+
+	xvTried  bool
+	xvPort   xv.Port
+	xvID     uint32
+	xvAttr   xproto.Atom
+	xv709    bool
+	xvMatrix int
+	xvShm    xshm
+	xvImage  *xv.QueryImageAttributesReply
+	xvSize   image.Point
+	xvMax    image.Point
+	xvActive bool
 
 	cursorFont xproto.Font
 	cursors    map[Cursor]xproto.Cursor
@@ -61,8 +87,9 @@ type viewX11 struct {
 	fullscreen bool
 	running    bool
 
-	last    image.Image
-	shmBusy bool
+	last       image.Image
+	shmPending int
+	path       int
 
 	syncOpcode       byte
 	syncBasic        uint32
@@ -168,7 +195,17 @@ func newX11(opts Options) (*viewX11, error) {
 		return v, fmt.Errorf("cannot set title: %w", err)
 	}
 
+	v.bgGC, err = xproto.NewGcontextId(v.xc)
+	if err != nil {
+		return v, fmt.Errorf("cannot create gc id: %w", err)
+	}
+
+	if err := xproto.CreateGCChecked(v.xc, v.bgGC, xproto.Drawable(v.window), xproto.GcForeground, []uint32{backPixel}).Check(); err != nil {
+		return v, fmt.Errorf("cannot create gc: %w", err)
+	}
+
 	v.initFrameSync()
+	v.initRender()
 
 	v.events = make(chan xgb.Event)
 
@@ -220,11 +257,8 @@ func (v *viewX11) Display(ctx context.Context, img image.Image, args ...any) err
 		}
 	}
 
-	if v.useShm {
-		if err := v.ensureBuffer(); err != nil {
-			return fmt.Errorf("cannot create image: %w", err)
-		}
-		v.compose(v.shmData, img)
+	if err := v.prepare(img); err != nil {
+		return err
 	}
 
 	event := xproto.ExposeEvent{Window: v.window, Width: uint16(v.winWidth), Height: uint16(v.winHeight)}
@@ -237,11 +271,8 @@ func (v *viewX11) Display(ctx context.Context, img image.Image, args ...any) err
 
 // Present draws img and waits until the compositor has presented it, or the next refresh tick without frame timings, or ctx is done.
 func (v *viewX11) Present(ctx context.Context, img image.Image) error {
-	if v.useShm {
-		if err := v.ensureBuffer(); err != nil {
-			return fmt.Errorf("cannot create image: %w", err)
-		}
-		v.compose(v.shmData, img)
+	if err := v.prepare(img); err != nil {
+		return err
 	}
 
 	v.last = img
@@ -256,7 +287,12 @@ func (v *viewX11) Present(ctx context.Context, img image.Image) error {
 		v.ticked = false
 	}
 
-	return v.run(ctx, img, func() bool { return v.ticked && v.frameWait == 0 && !v.shmBusy }, wake)
+	return v.run(ctx, img, func() bool { return v.ticked && v.frameWait == 0 && v.shmPending == 0 }, wake)
+}
+
+// PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
+func (v *viewX11) PresentFrame(ctx context.Context, f *Frame) error {
+	return v.Present(ctx, f)
 }
 
 func (v *viewX11) run(ctx context.Context, img image.Image, done func() bool, wake <-chan time.Time) error {
@@ -347,7 +383,7 @@ func (v *viewX11) run(ctx context.Context, img image.Image, done func() bool, wa
 			case xproto.ClientMessageEvent:
 				v.clientMessage(e)
 			case mshm.CompletionEvent:
-				v.shmBusy = false
+				v.shmPending = max(v.shmPending-1, 0)
 			case xproto.DestroyNotifyEvent:
 				if v.closedHandler != nil {
 					v.closedHandler()
@@ -610,12 +646,20 @@ func (v *viewX11) Close() error {
 		return nil
 	}
 
-	if v.shmId != 0 {
-		err := v.imageDestroy()
-		if err != nil {
-			e = errors.Join(e, err)
-		}
+	if err := v.imageDestroy(); err != nil {
+		e = errors.Join(e, err)
 	}
+
+	v.freeFrame()
+	if v.hasRender {
+		render.FreePicture(v.xc, v.winPic)
+	}
+	if v.xvPort != 0 {
+		v.stopXv()
+		xv.UngrabPort(v.xc, v.xvPort, xproto.TimeCurrentTime)
+		_ = v.xvShm.free(v.xc)
+	}
+	xproto.FreeGC(v.xc, v.bgGC)
 
 	for _, cid := range v.cursors {
 		_ = xproto.FreeCursorChecked(v.xc, cid).Check()
@@ -660,7 +704,7 @@ func (v *viewX11) Clear() {
 		return
 	}
 
-	fillPixels(v.shmData, v.bgPixel())
+	fillPixels(v.shm.data, v.bgPixel())
 	v.imageShmPut()
 }
 
@@ -709,7 +753,7 @@ func (v *viewX11) SetClosedHandler(handler ClosedHandler) {
 }
 
 func (v *viewX11) ensureBuffer() error {
-	if v.shmData != nil && v.bufW == v.winWidth && v.bufH == v.winHeight {
+	if v.shm.data != nil && v.bufW == v.winWidth && v.bufH == v.winHeight {
 		return nil
 	}
 
@@ -717,25 +761,9 @@ func (v *viewX11) ensureBuffer() error {
 		return err
 	}
 
-	var err error
-	size := v.winWidth * v.winHeight * 4
-
-	v.shmId, err = shm.Get(shm.IPC_PRIVATE, size, shm.IPC_CREAT|0666)
-	if err != nil {
+	if err := v.shm.alloc(v.xc, v.winWidth*v.winHeight*4); err != nil {
 		return err
 	}
-
-	v.shmSeg, err = mshm.NewSegId(v.xc)
-	if err != nil {
-		return err
-	}
-
-	v.shmData, err = shm.At(v.shmId, 0, 0)
-	if err != nil {
-		return err
-	}
-
-	mshm.Attach(v.xc, v.shmSeg, uint32(v.shmId), false)
 
 	v.bufW = v.winWidth
 	v.bufH = v.winHeight
@@ -744,37 +772,419 @@ func (v *viewX11) ensureBuffer() error {
 }
 
 func (v *viewX11) imageDestroy() error {
-	if v.shmId == 0 || v.shmSeg == 0 {
-		return nil
-	}
-
-	mshm.Detach(v.xc, v.shmSeg)
-
-	err := shm.Dt(v.shmData)
-	if err != nil {
-		return err
-	}
-
-	err = shm.Rm(v.shmId)
-	if err != nil {
-		return err
-	}
-
-	v.shmId = 0
-	v.shmSeg = 0
-	v.shmData = nil
 	v.bufW = 0
 	v.bufH = 0
+
+	return v.shm.free(v.xc)
+}
+
+func (v *viewX11) compose(data []byte, img image.Image) {
+	r := layout(v.bufW, v.bufH, 0, img)
+
+	fillAround(data, v.bufW, v.bufH, r, v.bgPixel())
+	blitImage(data, v.bufW, r, img, true, &v.video)
+}
+
+// initRender finds the window's RENDER format for scaling frames on the server.
+func (v *viewX11) initRender() {
+	if !v.useShm || render.Init(v.xc) != nil {
+		return
+	}
+
+	ver, err := render.QueryVersion(v.xc, 0, 11).Reply()
+	if err != nil || ver.MajorVersion == 0 && ver.MinorVersion < 10 {
+		return
+	}
+
+	formats, err := render.QueryPictFormats(v.xc).Reply()
+	if err != nil {
+		return
+	}
+
+	var format render.Pictformat
+	for _, s := range formats.Screens {
+		for _, d := range s.Depths {
+			for _, vis := range d.Visuals {
+				if vis.Visual == v.screen.RootVisual {
+					format = vis.Format
+				}
+			}
+		}
+	}
+	if format == 0 {
+		return
+	}
+
+	if v.winPic, err = render.NewPictureId(v.xc); err != nil {
+		return
+	}
+	if render.CreatePictureChecked(v.xc, v.winPic, xproto.Drawable(v.window), format, 0, nil).Check() != nil {
+		return
+	}
+
+	v.picFormat = format
+	v.hasRender = true
+}
+
+func (v *viewX11) renderFrame(img image.Image) (*Frame, bool) {
+	f, ok := img.(*Frame)
+
+	return f, ok && v.hasRender && f.YCbCr != nil && !f.Rect.Empty()
+}
+
+// uploadFrame converts f at its own size into the frame pixmap.
+func (v *viewX11) uploadFrame(f *Frame) error {
+	sw, sh := f.Rect.Dx(), f.Rect.Dy()
+	if v.vShm.data == nil || v.vW != sw || v.vH != sh {
+		if err := v.allocFrame(sw, sh); err != nil {
+			return err
+		}
+	}
+
+	blitImage(v.vShm.data, sw, image.Rect(0, 0, sw, sh), f, true, &v.video)
+
+	mshm.PutImage(v.xc, xproto.Drawable(v.vPix), v.gc, uint16(sw), uint16(sh), 0, 0, uint16(sw), uint16(sh), 0, 0,
+		v.screen.RootDepth, xproto.ImageFormatZPixmap, 1, v.vShm.seg, 0)
+	v.shmPending++
 
 	return nil
 }
 
-func (v *viewX11) compose(data []byte, img image.Image) {
-	b := img.Bounds()
-	r := placeImage(v.bufW, v.bufH, 0, b.Dx(), b.Dy())
+func (v *viewX11) allocFrame(w, h int) error {
+	v.freeFrame()
 
-	fillAround(data, v.bufW, v.bufH, r, v.bgPixel())
-	blitImage(data, v.bufW, r, img, true)
+	if err := v.vShm.alloc(v.xc, w*h*4); err != nil {
+		return err
+	}
+
+	var err error
+	if v.vPix, err = xproto.NewPixmapId(v.xc); err != nil {
+		v.freeFrame()
+		return err
+	}
+	xproto.CreatePixmap(v.xc, v.screen.RootDepth, v.vPix, xproto.Drawable(v.window), uint16(w), uint16(h))
+
+	if v.vPic, err = render.NewPictureId(v.xc); err != nil {
+		v.freeFrame()
+		return err
+	}
+	render.CreatePicture(v.xc, v.vPic, xproto.Drawable(v.vPix), v.picFormat, render.CpRepeat, []uint32{render.RepeatPad})
+	render.SetPictureFilter(v.xc, v.vPic, uint16(len("bilinear")), "bilinear", nil)
+
+	v.vW, v.vH = w, h
+	v.vScale = image.Point{}
+
+	return nil
+}
+
+func (v *viewX11) freeFrame() {
+	if v.vPic != 0 {
+		render.FreePicture(v.xc, v.vPic)
+		v.vPic = 0
+	}
+	if v.vPix != 0 {
+		xproto.FreePixmap(v.xc, v.vPix)
+		v.vPix = 0
+	}
+	_ = v.vShm.free(v.xc)
+	v.vW, v.vH = 0, 0
+}
+
+type xshm struct {
+	id   int
+	seg  mshm.Seg
+	data []byte
+}
+
+func (s *xshm) alloc(xc *xgb.Conn, size int) error {
+	if err := s.free(xc); err != nil {
+		return err
+	}
+
+	id, err := shm.Get(shm.IPC_PRIVATE, size, shm.IPC_CREAT|0666)
+	if err != nil {
+		return err
+	}
+
+	data, err := shm.At(id, 0, 0)
+	if err != nil {
+		_ = shm.Rm(id)
+		return err
+	}
+
+	seg, err := mshm.NewSegId(xc)
+	if err != nil {
+		_ = shm.Dt(data)
+		_ = shm.Rm(id)
+		return err
+	}
+	mshm.Attach(xc, seg, uint32(id), false)
+
+	s.id, s.seg, s.data = id, seg, data
+
+	return nil
+}
+
+func (s *xshm) free(xc *xgb.Conn) error {
+	if s.data == nil {
+		return nil
+	}
+
+	mshm.Detach(xc, s.seg)
+	err := errors.Join(shm.Dt(s.data), shm.Rm(s.id))
+	*s = xshm{}
+
+	return err
+}
+
+// fillBars fills the window outside r with the background.
+func (v *viewX11) fillBars(r image.Rectangle) {
+	var bars []xproto.Rectangle
+	for _, b := range barRects(v.winWidth, v.winHeight, r) {
+		bars = append(bars, xproto.Rectangle{X: int16(b.Min.X), Y: int16(b.Min.Y), Width: uint16(b.Dx()), Height: uint16(b.Dy())})
+	}
+	if len(bars) > 0 {
+		xproto.PolyFillRectangle(v.xc, xproto.Drawable(v.window), v.bgGC, bars)
+	}
+}
+
+// putFrame scales the frame pixmap into the window and fills the bars around it.
+func (v *viewX11) putFrame(f *Frame) {
+	r := layout(v.winWidth, v.winHeight, 0, f)
+	v.fillBars(r)
+
+	if r.Empty() {
+		return
+	}
+
+	if s := r.Size(); s != v.vScale {
+		render.SetPictureTransform(v.xc, v.vPic, render.Transform{
+			Matrix11: render.Fixed((int64(v.vW)<<16 + int64(s.X)/2) / int64(s.X)),
+			Matrix22: render.Fixed((int64(v.vH)<<16 + int64(s.Y)/2) / int64(s.Y)),
+			Matrix33: 1 << 16,
+		})
+		v.vScale = s
+	}
+
+	render.Composite(v.xc, render.PictOpSrc, v.vPic, 0, v.winPic, 0, 0, 0, 0,
+		int16(r.Min.X), int16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))
+}
+
+const (
+	pathCPU = iota
+	pathRender
+	pathXv
+)
+
+const (
+	fourccI420 = 0x30323449
+	fourccYV12 = 0x32315659
+)
+
+// initXv grabs an Xv port that takes I420 or YV12 images.
+func (v *viewX11) initXv() {
+	v.xvTried = true
+	if !v.useShm || xv.Init(v.xc) != nil {
+		return
+	}
+
+	adaptors, err := xv.QueryAdaptors(v.xc, v.window).Reply()
+	if err != nil {
+		return
+	}
+
+	for _, a := range adaptors.Info {
+		if a.Type&xv.TypeImageMask == 0 || a.Type&xv.TypeInputMask == 0 {
+			continue
+		}
+
+		formats, err := xv.ListImageFormats(v.xc, a.BaseId).Reply()
+		if err != nil {
+			continue
+		}
+
+		var id uint32
+		for _, f := range formats.Format {
+			if f.Id == fourccI420 || f.Id == fourccYV12 && id == 0 {
+				id = f.Id
+			}
+		}
+		if id == 0 {
+			continue
+		}
+
+		for p := range xv.Port(a.NumPorts) {
+			port := a.BaseId + p
+			if r, err := xv.GrabPort(v.xc, port, xproto.TimeCurrentTime).Reply(); err != nil || r.Result != xv.GrabPortStatusSuccess {
+				continue
+			}
+
+			v.xvPort, v.xvID = port, id
+			v.xvMax = v.xvMaxImage()
+			v.initXvAttributes()
+
+			return
+		}
+	}
+}
+
+// xvMaxImage returns the largest image the port takes, from its XV_IMAGE encoding.
+func (v *viewX11) xvMaxImage() image.Point {
+	enc, err := xv.QueryEncodings(v.xc, v.xvPort).Reply()
+	if err != nil {
+		return image.Point{}
+	}
+
+	for _, e := range enc.Info {
+		if strings.TrimRight(e.Name, "\x00") == "XV_IMAGE" {
+			return image.Pt(int(e.Width), int(e.Height))
+		}
+	}
+
+	return image.Point{}
+}
+
+func (v *viewX11) initXvAttributes() {
+	attrs, err := xv.QueryPortAttributes(v.xc, v.xvPort).Reply()
+	if err != nil {
+		return
+	}
+
+	for _, a := range attrs.Attributes {
+		name := strings.TrimRight(a.Name, "\x00")
+		switch {
+		case name == "XV_SYNC_TO_VBLANK" && a.Flags&xv.AttributeFlagSettable != 0:
+			if atom, err := v.atom(name); err == nil {
+				xv.SetPortAttribute(v.xc, v.xvPort, atom, 1)
+			}
+		case (name == "XV_ITURBT_709" || name == "XV_COLORSPACE") && a.Flags&xv.AttributeFlagSettable != 0 && a.Max >= 1:
+			if atom, err := v.atom(name); err == nil {
+				v.xvAttr, v.xv709 = atom, true
+			}
+		}
+	}
+}
+
+// xvFrame reports whether Xv can show img: 4:2:0 at an even origin in limited range, in a matrix the port offers.
+func (v *viewX11) xvFrame(img image.Image) (*Frame, bool) {
+	f, ok := img.(*Frame)
+	if !ok || f.YCbCr == nil || f.Rect.Empty() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || f.FullRange ||
+		(f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 {
+		return f, false
+	}
+
+	if f.Matrix == 2020 {
+		return f, false
+	}
+
+	if !v.xvTried {
+		v.initXv()
+	}
+
+	size := f.Rect.Size()
+
+	return f, v.xvPort != 0 && (f.Matrix != 709 || v.xv709) && size.X <= v.xvMax.X && size.Y <= v.xvMax.Y
+}
+
+// uploadXv copies f into the Xv image.
+func (v *viewX11) uploadXv(f *Frame) error {
+	if size := f.Rect.Size(); v.xvImage == nil || v.xvSize != size {
+		a, err := xv.QueryImageAttributes(v.xc, v.xvPort, v.xvID, uint16(size.X), uint16(size.Y)).Reply()
+		if err != nil {
+			return err
+		}
+		if len(a.Pitches) < 3 || len(a.Offsets) < 3 {
+			return fmt.Errorf("xv image has %d planes", len(a.Pitches))
+		}
+		if int(a.Width) < size.X || int(a.Height) < size.Y {
+			return fmt.Errorf("xv image %dx%d is smaller than %v", a.Width, a.Height, size)
+		}
+		v.xvImage = nil
+		if err := v.xvShm.alloc(v.xc, int(a.DataSize)); err != nil {
+			return err
+		}
+		v.xvImage, v.xvSize = a, size
+	}
+
+	if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
+		v.video.luma = make([]byte, f.Rect.Dx())
+	}
+	copyXv(v.xvShm.data, v.xvImage, f.YCbCr, f.OSD, v.video.luma, v.xvID == fourccYV12)
+
+	if v.xvAttr != 0 && f.Matrix != v.xvMatrix {
+		val := int32(0)
+		if f.Matrix == 709 {
+			val = 1
+		}
+		xv.SetPortAttribute(v.xc, v.xvPort, v.xvAttr, val)
+		v.xvMatrix = f.Matrix
+	}
+
+	v.xvActive = true
+
+	return nil
+}
+
+// copyXv writes a 4:2:0 picture at an even origin into a planar Xv image, repeating the last row and column out to its size.
+func copyXv(dst []byte, img *xv.QueryImageAttributesReply, src *image.YCbCr, osd *image.Alpha, luma []byte, yv12 bool) {
+	pitches, offsets := img.Pitches, img.Offsets
+	x0, y0 := src.Rect.Min.X, src.Rect.Min.Y
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	iw, ih := max(int(img.Width), w), max(int(img.Height), h)
+
+	for y := range ih {
+		sy := y0 + min(y, h-1)
+		ys := src.Y[src.YOffset(x0, sy):][:w]
+		if osd != nil {
+			ys = brighten(luma[:w], ys, osd, x0, sy)
+		}
+		row := dst[int(offsets[0])+y*int(pitches[0]):][:iw]
+		copy(row, ys)
+		for x := w; x < iw; x++ {
+			row[x] = row[w-1]
+		}
+	}
+
+	u, vp := 1, 2
+	if yv12 {
+		u, vp = 2, 1
+	}
+	cw, sw := (iw+1)/2, (w+1)/2
+	put := func(i, cy, c int, plane []byte) {
+		row := dst[int(offsets[i])+cy*int(pitches[i]):][:cw]
+		copy(row, plane[c:c+sw])
+		for x := sw; x < cw; x++ {
+			row[x] = row[sw-1]
+		}
+	}
+	for cy := range (ih + 1) / 2 {
+		c := src.COffset(x0, y0+min(2*cy, h-1))
+		put(u, cy, c, src.Cb)
+		put(vp, cy, c, src.Cr)
+	}
+}
+
+// putXv shows the Xv image scaled into the window and fills the bars around it.
+func (v *viewX11) putXv(f *Frame) {
+	r := layout(v.winWidth, v.winHeight, 0, f)
+	v.fillBars(r)
+
+	if r.Empty() {
+		return
+	}
+
+	xv.ShmPutImage(v.xc, v.xvPort, xproto.Drawable(v.window), v.gc, v.xvShm.seg, v.xvID, 0,
+		0, 0, uint16(v.xvSize.X), uint16(v.xvSize.Y),
+		int16(r.Min.X), int16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()),
+		v.xvImage.Width, v.xvImage.Height, 1)
+	v.shmPending++
+}
+
+func (v *viewX11) stopXv() {
+	if v.xvActive {
+		xv.StopVideo(v.xc, v.xvPort, xproto.Drawable(v.window))
+		v.xvActive = false
+	}
 }
 
 func (v *viewX11) bgPixel() [4]byte {
@@ -787,26 +1197,67 @@ func (v *viewX11) imageShmPut() {
 		0, 0, // SrcX, SrcY,
 		uint16(v.bufW), uint16(v.bufH), // SrcWidth, SrcHeight,
 		0, 0, // DstX, DstY,
-		v.screen.RootDepth, xproto.ImageFormatZPixmap, 1, v.shmSeg, 0)
-	v.shmBusy = true
+		v.screen.RootDepth, xproto.ImageFormatZPixmap, 1, v.shm.seg, 0)
+	v.shmPending++
+}
+
+// prepare composes img into the SHM buffer, or uploads a frame for RENDER to scale.
+func (v *viewX11) prepare(img image.Image) error {
+	if f, ok := v.xvFrame(img); ok && v.uploadXv(f) == nil {
+		v.path = pathXv
+
+		return nil
+	}
+
+	v.stopXv()
+
+	if f, ok := v.renderFrame(img); ok {
+		if err := v.uploadFrame(f); err != nil {
+			return fmt.Errorf("cannot upload frame: %w", err)
+		}
+		v.path = pathRender
+
+		return nil
+	}
+
+	v.path = pathCPU
+	if v.useShm {
+		if err := v.ensureBuffer(); err != nil {
+			return fmt.Errorf("cannot create image: %w", err)
+		}
+		v.compose(v.shm.data, img)
+	}
+
+	return nil
 }
 
 func (v *viewX11) put(img image.Image) {
 	v.beginFrame()
-	if v.useShm {
+	f, _ := img.(*Frame)
+	switch {
+	case v.path == pathXv && f != nil:
+		v.putXv(f)
+	case v.path == pathRender && f != nil:
+		v.putFrame(f)
+	case v.useShm:
 		v.imageShmPut()
-	} else {
+	default:
 		v.imagePut(img)
 	}
 	v.endFrame()
 }
 
 func (v *viewX11) repaint() {
+	if v.path != pathCPU {
+		v.put(v.last)
+		return
+	}
+
 	if v.useShm {
 		if err := v.ensureBuffer(); err != nil {
 			return
 		}
-		v.compose(v.shmData, v.last)
+		v.compose(v.shm.data, v.last)
 	}
 	v.put(v.last)
 }

@@ -90,6 +90,11 @@ func (v *View) Present(ctx context.Context, img image.Image) error {
 	return v.viewer.Present(ctx, img)
 }
 
+// PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
+func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
+	return v.viewer.PresentFrame(ctx, f)
+}
+
 // ToggleFullscreen toggles window fullscreen.
 func (v *View) ToggleFullscreen() error {
 	return v.viewer.ToggleFullscreen()

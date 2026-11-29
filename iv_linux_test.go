@@ -14,6 +14,7 @@ import (
 	"github.com/NeowayLabs/drm/mode"
 	"github.com/gen2brain/wl"
 	"github.com/jezek/xgb/xproto"
+	"github.com/jezek/xgb/xv"
 	"github.com/pbnjay/pixfont"
 )
 
@@ -198,5 +199,113 @@ func TestX11FrameSyncMessages(t *testing.T) {
 	v.clientMessage(msg(10, 99, 0, 8, 2, 1))
 	if v.syncPending != 0 {
 		t.Fatal("WM_PROTOCOLS message for another protocol was taken as a sync request")
+	}
+}
+
+func TestCopyXv(t *testing.T) {
+	full := image.NewYCbCr(image.Rect(0, 0, 21, 15), image.YCbCrSubsampleRatio420)
+	for i := range full.Y {
+		full.Y[i] = byte(i*7 + 3)
+	}
+	for i := range full.Cb {
+		full.Cb[i], full.Cr[i] = byte(i*13+1), byte(255-i*29)
+	}
+	osd := image.NewAlpha(image.Rect(4, 3, 9, 6))
+	for i := range osd.Pix {
+		osd.Pix[i] = byte(40 + i*9)
+	}
+
+	for _, r := range []image.Rectangle{full.Rect, image.Rect(2, 2, 20, 14), image.Rect(2, 4, 17, 13), image.Rect(4, 2, 18, 15)} {
+		for _, yv12 := range []bool{false, true} {
+			for _, o := range []*image.Alpha{nil, osd} {
+				src := full.SubImage(r).(*image.YCbCr)
+				iw, ih := (r.Dx()+1)&^1, (r.Dy()+1)&^1
+				cw, ch := iw/2, ih/2
+				pitches := []uint32{uint32(iw + 5), uint32(cw + 3), uint32(cw + 3)}
+				offsets := []uint32{7, uint32(7 + int(pitches[0])*ih + 2), uint32(9 + int(pitches[0])*ih + int(pitches[1])*ch + 4)}
+				dst := make([]byte, int(offsets[2])+int(pitches[2])*ch)
+				img := &xv.QueryImageAttributesReply{Width: uint16(iw), Height: uint16(ih), Pitches: pitches, Offsets: offsets}
+
+				copyXv(dst, img, src, o, make([]byte, r.Dx()), yv12)
+
+				lumaAt := func(px, py int) byte { return dst[int(offsets[0])+py*int(pitches[0])+px] }
+				for py := range ih {
+					for px := range iw {
+						if want := lumaAt(min(px, r.Dx()-1), min(py, r.Dy()-1)); lumaAt(px, py) != want {
+							t.Fatalf("%v: padding at %d,%d = %d, want %d", r, px, py, lumaAt(px, py), want)
+						}
+					}
+				}
+
+				u, v := 1, 2
+				if yv12 {
+					u, v = 2, 1
+				}
+				for y := r.Min.Y; y < r.Max.Y; y++ {
+					for x := r.Min.X; x < r.Max.X; x++ {
+						c := src.YCbCrAt(x, y)
+						yy := c.Y
+						if o != nil {
+							yy += byte((int(255-yy)*int(o.AlphaAt(x, y).A) + 127) / 255)
+						}
+						px, py := x-r.Min.X, y-r.Min.Y
+						if got := dst[int(offsets[0])+py*int(pitches[0])+px]; got != yy {
+							t.Fatalf("%v yv12=%v: Y at %d,%d = %d, want %d", r, yv12, x, y, got, yy)
+						}
+						ci := (py/2)*int(pitches[1]) + px/2
+						if got := dst[int(offsets[u])+ci]; got != c.Cb {
+							t.Fatalf("%v yv12=%v: Cb at %d,%d = %d, want %d", r, yv12, x, y, got, c.Cb)
+						}
+						if got := dst[int(offsets[v])+ci]; got != c.Cr {
+							t.Fatalf("%v yv12=%v: Cr at %d,%d = %d, want %d", r, yv12, x, y, got, c.Cr)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCopyNV12(t *testing.T) {
+	full := image.NewYCbCr(image.Rect(0, 0, 21, 15), image.YCbCrSubsampleRatio420)
+	for i := range full.Y {
+		full.Y[i] = byte(i*7 + 3)
+	}
+	for i := range full.Cb {
+		full.Cb[i], full.Cr[i] = byte(i*13+1), byte(255-i*29)
+	}
+	osd := image.NewAlpha(image.Rect(4, 3, 9, 6))
+	for i := range osd.Pix {
+		osd.Pix[i] = byte(40 + i*9)
+	}
+
+	for _, r := range []image.Rectangle{full.Rect, image.Rect(2, 2, 20, 14), image.Rect(2, 4, 17, 13), image.Rect(4, 2, 18, 15)} {
+		for _, o := range []*image.Alpha{nil, osd} {
+			src := full.SubImage(r).(*image.YCbCr)
+			w, h := (r.Dx()+1)&^1, (r.Dy()+1)&^1
+			pitch := w + 6
+			uv := pitch*h + 10
+			dst := make([]byte, uv+pitch*h/2)
+
+			copyNV12(dst, pitch, uv, w, h, src, o, make([]byte, r.Dx()))
+
+			for py := range h {
+				for px := range w {
+					x, y := r.Min.X+min(px, r.Dx()-1), r.Min.Y+min(py, r.Dy()-1)
+					c := src.YCbCrAt(x, y)
+					yy := c.Y
+					if o != nil {
+						yy += byte((int(255-yy)*int(o.AlphaAt(x, y).A) + 127) / 255)
+					}
+					if got := dst[py*pitch+px]; got != yy {
+						t.Fatalf("%v: Y at %d,%d = %d, want %d", r, px, py, got, yy)
+					}
+					ci := uv + (py/2)*pitch + px/2*2
+					if dst[ci] != c.Cb || dst[ci+1] != c.Cr {
+						t.Fatalf("%v: CbCr at %d,%d = %d %d, want %d %d", r, px, py, dst[ci], dst[ci+1], c.Cb, c.Cr)
+					}
+				}
+			}
+		}
 	}
 }

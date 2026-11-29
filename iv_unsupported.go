@@ -26,6 +26,10 @@ func (v *View) Present(ctx context.Context, img image.Image) error {
 	return nil
 }
 
+func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
+	return nil
+}
+
 func (v *View) ToggleFullscreen() error {
 	return nil
 }

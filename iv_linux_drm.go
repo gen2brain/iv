@@ -25,6 +25,8 @@ import (
 )
 
 type viewDRM struct {
+	video video
+
 	dev *os.File
 
 	msets    []mset
@@ -130,6 +132,8 @@ func newDRM(opts Options) (*viewDRM, error) {
 		return v, err
 	}
 
+	v.planeInit()
+
 	err = v.kbInit()
 	if err != nil {
 		return v, fmt.Errorf("cannot set termios: %w", err)
@@ -229,6 +233,11 @@ func (v *viewDRM) Present(ctx context.Context, img image.Image) error {
 	}
 
 	return v.run(ctx, func() bool { return ticked && !v.flipping() }, func() { ticked = true }, wake)
+}
+
+// PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
+func (v *viewDRM) PresentFrame(ctx context.Context, f *Frame) error {
+	return v.Present(ctx, f)
 }
 
 func (v *viewDRM) show(img image.Image) {
@@ -473,11 +482,15 @@ func (v *viewDRM) SetTitle(title string) error {
 func (v *viewDRM) render(ms *mset, src image.Image) {
 	w, h := int(ms.mode.Width), int(ms.mode.Height)
 
-	b := src.Bounds()
-	r := placeImage(w, h, 0, b.Dx(), b.Dy())
+	r := layout(w, h, 0, src)
+
+	if f, ok := src.(*Frame); ok && v.renderPlane(ms, f, r) {
+		return
+	}
+	v.hidePlane(ms)
 
 	fillAround(ms.back, w, h, r, v.bgPixel())
-	blitImage(ms.back, w, r, src, true)
+	blitImage(ms.back, w, r, src, true, &v.video)
 
 	if v.title != "" {
 		c := &wlCanvas{data: ms.back, stride: w * 4, w: w, h: h}
@@ -682,6 +695,7 @@ func (v *viewDRM) Close() error {
 func (v *viewDRM) Clear() {
 	for j := range v.msets {
 		ms := &v.msets[j]
+		v.hidePlane(ms)
 		fillPixels(ms.back, v.bgPixel())
 		v.present(ms, int(ms.mode.Width), int(ms.mode.Height))
 	}
@@ -858,6 +872,12 @@ func (v *viewDRM) fbDestroy(ms mset) error {
 	var e error
 
 	v.waitFlip(&ms)
+	v.hidePlane(&ms)
+	if ms.plane != nil {
+		for i := range ms.plane.fbs {
+			v.freeYUV(&ms.plane.fbs[i])
+		}
+	}
 
 	for _, fb := range ms.fbs {
 		if fb.data == nil {
@@ -944,6 +964,7 @@ type frameBuffer struct {
 }
 
 type mset struct {
+	plane     *drmPlane
 	mode      *mode.Modeset
 	fbs       [2]frameBuffer
 	front     int
@@ -1103,4 +1124,486 @@ var cursorFleur = []string{
 	"      o###o",
 	"       o#o",
 	"        o",
+}
+
+type drmSetClientCap struct {
+	capability uint64
+	value      uint64
+}
+
+type drmModeGetPlaneRes struct {
+	planeIDPtr  uint64
+	countPlanes uint32
+	_           uint32
+}
+
+type drmModeGetPlane struct {
+	planeID          uint32
+	crtcID           uint32
+	fbID             uint32
+	possibleCrtcs    uint32
+	gammaSize        uint32
+	countFormatTypes uint32
+	formatTypePtr    uint64
+}
+
+type drmModeObjGetProperties struct {
+	propsPtr      uint64
+	propValuesPtr uint64
+	countProps    uint32
+	objID         uint32
+	objType       uint32
+	_             uint32
+}
+
+type drmModeGetProperty struct {
+	valuesPtr      uint64
+	enumBlobPtr    uint64
+	propID         uint32
+	flags          uint32
+	name           [32]byte
+	countValues    uint32
+	countEnumBlobs uint32
+}
+
+type drmModePropertyEnum struct {
+	value uint64
+	name  [32]byte
+}
+
+type drmModeFBCmd2 struct {
+	fbID        uint32
+	width       uint32
+	height      uint32
+	pixelFormat uint32
+	flags       uint32
+	handles     [4]uint32
+	pitches     [4]uint32
+	offsets     [4]uint32
+	_           uint32
+	modifier    [4]uint64
+}
+
+type drmModeAtomic struct {
+	flags         uint32
+	countObjs     uint32
+	objsPtr       uint64
+	countPropsPtr uint64
+	propsPtr      uint64
+	propValuesPtr uint64
+	reserved      uint64
+	userData      uint64
+}
+
+var (
+	ioctlSetClientCap     = ioctl.NewCode(ioctl.Write, uint16(unsafe.Sizeof(drmSetClientCap{})), drm.IOCTLBase, 0x0D)
+	ioctlModeGetPlaneRes  = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmModeGetPlaneRes{})), drm.IOCTLBase, 0xB5)
+	ioctlModeGetPlane     = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmModeGetPlane{})), drm.IOCTLBase, 0xB6)
+	ioctlModeAddFB2       = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmModeFBCmd2{})), drm.IOCTLBase, 0xB8)
+	ioctlModeObjGetProps  = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmModeObjGetProperties{})), drm.IOCTLBase, 0xB9)
+	ioctlModeGetProperty  = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmModeGetProperty{})), drm.IOCTLBase, 0xAA)
+	ioctlModeAtomicCommit = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmModeAtomic{})), drm.IOCTLBase, 0xBC)
+)
+
+const (
+	drmClientCapUniversalPlanes = 2
+	drmClientCapAtomic          = 3
+	drmModeObjectPlane          = 0xeeeeeeee
+	drmModeAtomicNonblock       = 0x0200
+	drmPlaneTypeOverlay         = 0
+	drmFormatNV12               = 0x3231564e
+)
+
+// drmPlane is an overlay plane that scans out NV12 frames, scaled and converted by the display engine.
+type drmPlane struct {
+	id    uint32
+	props map[string]uint32
+	enc   map[int]uint64
+	rng   [2]uint64
+	hasCS bool
+
+	fbs      [2]yuvFB
+	next     int
+	on       bool
+	rect     image.Rectangle
+	title    string
+	rejected map[planeKey]bool
+}
+
+type planeKey struct {
+	size      image.Point
+	dst       image.Rectangle
+	matrix    int
+	fullRange bool
+}
+
+type yuvFB struct {
+	id, handle uint32
+	data       []byte
+	pitch      int
+	uv         int
+	w, h       int
+}
+
+func (v *viewDRM) setCap(c uint64) error {
+	cc := drmSetClientCap{capability: c, value: 1}
+
+	return ioctl.Do(v.dev.Fd(), uintptr(ioctlSetClientCap), uintptr(unsafe.Pointer(&cc)))
+}
+
+// planeInit finds an NV12 overlay plane with atomic properties for every modeset.
+func (v *viewDRM) planeInit() {
+	if v.setCap(drmClientCapUniversalPlanes) != nil || v.setCap(drmClientCapAtomic) != nil {
+		return
+	}
+
+	res, err := mode.GetResources(v.dev)
+	if err != nil {
+		return
+	}
+
+	var pr drmModeGetPlaneRes
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeGetPlaneRes), uintptr(unsafe.Pointer(&pr))) != nil || pr.countPlanes == 0 {
+		return
+	}
+	ids := make([]uint32, pr.countPlanes)
+	pr.planeIDPtr = uint64(uintptr(unsafe.Pointer(&ids[0])))
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeGetPlaneRes), uintptr(unsafe.Pointer(&pr))) != nil {
+		return
+	}
+	ids = ids[:min(int(pr.countPlanes), len(ids))]
+
+	used := map[uint32]bool{}
+	for j := range v.msets {
+		ms := &v.msets[j]
+		idx := slices.Index(res.Crtcs, ms.mode.Crtc)
+		if idx < 0 {
+			continue
+		}
+
+		for _, id := range ids {
+			if used[id] {
+				continue
+			}
+			if p := v.overlayPlane(id, idx); p != nil {
+				ms.plane = p
+				used[id] = true
+				break
+			}
+		}
+	}
+}
+
+func (v *viewDRM) overlayPlane(id uint32, crtcIndex int) *drmPlane {
+	gp := drmModeGetPlane{planeID: id}
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeGetPlane), uintptr(unsafe.Pointer(&gp))) != nil {
+		return nil
+	}
+	if gp.possibleCrtcs&(1<<crtcIndex) == 0 || gp.countFormatTypes == 0 {
+		return nil
+	}
+
+	formats := make([]uint32, gp.countFormatTypes)
+	gp.formatTypePtr = uint64(uintptr(unsafe.Pointer(&formats[0])))
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeGetPlane), uintptr(unsafe.Pointer(&gp))) != nil {
+		return nil
+	}
+	if !slices.Contains(formats[:min(int(gp.countFormatTypes), len(formats))], drmFormatNV12) {
+		return nil
+	}
+
+	props, values := v.objectProps(id, drmModeObjectPlane)
+	p := &drmPlane{id: id, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}}
+
+	isOverlay := false
+	for i, pid := range props {
+		name, enums := v.property(pid)
+		p.props[name] = pid
+		switch name {
+		case "type":
+			isOverlay = values[i] == drmPlaneTypeOverlay
+		case "COLOR_ENCODING":
+			for val, n := range enums {
+				switch n {
+				case "ITU-R BT.601 YCbCr":
+					p.enc[601] = val
+				case "ITU-R BT.709 YCbCr":
+					p.enc[709] = val
+				case "ITU-R BT.2020 YCbCr":
+					p.enc[2020] = val
+				}
+			}
+		case "COLOR_RANGE":
+			p.hasCS = true
+			for val, n := range enums {
+				switch n {
+				case "YCbCr limited range":
+					p.rng[0] = val
+				case "YCbCr full range":
+					p.rng[1] = val
+				}
+			}
+		}
+	}
+
+	for _, n := range []string{"FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H"} {
+		if p.props[n] == 0 {
+			return nil
+		}
+	}
+	if !isOverlay {
+		return nil
+	}
+
+	return p
+}
+
+func (v *viewDRM) objectProps(id, typ uint32) ([]uint32, []uint64) {
+	gp := drmModeObjGetProperties{objID: id, objType: typ}
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeObjGetProps), uintptr(unsafe.Pointer(&gp))) != nil || gp.countProps == 0 {
+		return nil, nil
+	}
+
+	props := make([]uint32, gp.countProps)
+	values := make([]uint64, gp.countProps)
+	gp.propsPtr = uint64(uintptr(unsafe.Pointer(&props[0])))
+	gp.propValuesPtr = uint64(uintptr(unsafe.Pointer(&values[0])))
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeObjGetProps), uintptr(unsafe.Pointer(&gp))) != nil {
+		return nil, nil
+	}
+	n := min(int(gp.countProps), len(props))
+
+	return props[:n], values[:n]
+}
+
+func (v *viewDRM) property(id uint32) (string, map[uint64]string) {
+	gp := drmModeGetProperty{propID: id}
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeGetProperty), uintptr(unsafe.Pointer(&gp))) != nil {
+		return "", nil
+	}
+
+	name := cString(gp.name[:])
+	if gp.countEnumBlobs == 0 {
+		return name, nil
+	}
+
+	enums := make([]drmModePropertyEnum, gp.countEnumBlobs)
+	values := make([]uint64, max(gp.countValues, 1))
+	gp.enumBlobPtr = uint64(uintptr(unsafe.Pointer(&enums[0])))
+	gp.valuesPtr = uint64(uintptr(unsafe.Pointer(&values[0])))
+	gp.countValues = uint32(len(values))
+	if ioctl.Do(v.dev.Fd(), uintptr(ioctlModeGetProperty), uintptr(unsafe.Pointer(&gp))) != nil {
+		return name, nil
+	}
+
+	out := map[uint64]string{}
+	for _, e := range enums[:min(int(gp.countEnumBlobs), len(enums))] {
+		out[e.value] = cString(e.name[:])
+	}
+
+	return name, out
+}
+
+func cString(b []byte) string {
+	if i := slices.Index(b, 0); i >= 0 {
+		b = b[:i]
+	}
+
+	return string(b)
+}
+
+// renderPlane shows a 4:2:0 frame on the overlay plane, with the primary plane holding the background and title.
+func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
+	p := ms.plane
+	if p == nil || f.YCbCr == nil || r.Empty() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 {
+		return false
+	}
+
+	m := f.Matrix
+	if m != 709 && m != 2020 {
+		m = 601
+	}
+	enc, ok := p.enc[m]
+	if len(p.enc) == 0 {
+		ok = m == 601
+	}
+	if !ok || f.FullRange && !p.hasCS {
+		return false
+	}
+
+	key := planeKey{f.Rect.Size(), r, m, f.FullRange}
+	if p.rejected[key] {
+		return false
+	}
+
+	w, h := int(ms.mode.Width), int(ms.mode.Height)
+	if !p.on || p.rect != r || p.title != v.title {
+		fillPixels(ms.back[:w*h*4], v.bgPixel())
+		if v.title != "" {
+			c := &wlCanvas{data: ms.back, stride: w * 4, w: w, h: h}
+			drawTitleOverlay(c, v.title, v.textColor)
+		}
+		v.present(ms, w, h)
+		p.rect, p.title = r, v.title
+	}
+
+	v.waitFlip(ms)
+
+	fb := &p.fbs[p.next]
+	sw, sh := (f.Rect.Dx()+1)&^1, (f.Rect.Dy()+1)&^1
+	if fb.data == nil || fb.w != sw || fb.h != sh {
+		v.freeYUV(fb)
+		if err := v.allocYUV(fb, sw, sh); err != nil {
+			p.rejected[key] = true
+			return false
+		}
+	}
+
+	if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
+		v.video.luma = make([]byte, f.Rect.Dx())
+	}
+	copyNV12(fb.data, fb.pitch, fb.uv, sw, sh, f.YCbCr, f.OSD, v.video.luma)
+
+	props := []uint32{p.props["FB_ID"], p.props["CRTC_ID"],
+		p.props["SRC_X"], p.props["SRC_Y"], p.props["SRC_W"], p.props["SRC_H"],
+		p.props["CRTC_X"], p.props["CRTC_Y"], p.props["CRTC_W"], p.props["CRTC_H"]}
+	values := []uint64{uint64(fb.id), uint64(ms.mode.Crtc),
+		0, 0, uint64(f.Rect.Dx()) << 16, uint64(f.Rect.Dy()) << 16,
+		uint64(int64(r.Min.X)), uint64(int64(r.Min.Y)), uint64(r.Dx()), uint64(r.Dy())}
+	if id := p.props["COLOR_ENCODING"]; id != 0 && len(p.enc) > 0 {
+		props, values = append(props, id), append(values, enc)
+	}
+	if id := p.props["COLOR_RANGE"]; id != 0 && p.hasCS {
+		rv := p.rng[0]
+		if f.FullRange {
+			rv = p.rng[1]
+		}
+		props, values = append(props, id), append(values, rv)
+	}
+
+	if err := v.atomicPlane(p.id, props, values, drmModeAtomicNonblock|drmModePageFlipEvent, uint64(ms.mode.Crtc)); err != nil {
+		p.rejected[key] = true
+		return false
+	}
+
+	ms.flipping = true
+	p.on = true
+	p.next = 1 - p.next
+
+	return true
+}
+
+func (v *viewDRM) hidePlane(ms *mset) {
+	p := ms.plane
+	if p == nil || !p.on {
+		return
+	}
+
+	v.waitFlip(ms)
+	_ = v.atomicPlane(p.id, []uint32{p.props["FB_ID"], p.props["CRTC_ID"]}, []uint64{0, 0}, 0, 0)
+	p.on = false
+}
+
+func (v *viewDRM) atomicPlane(id uint32, props []uint32, values []uint64, flags uint32, user uint64) error {
+	objs := []uint32{id}
+	counts := []uint32{uint32(len(props))}
+	a := drmModeAtomic{
+		flags:         flags,
+		countObjs:     1,
+		objsPtr:       uint64(uintptr(unsafe.Pointer(&objs[0]))),
+		countPropsPtr: uint64(uintptr(unsafe.Pointer(&counts[0]))),
+		propsPtr:      uint64(uintptr(unsafe.Pointer(&props[0]))),
+		propValuesPtr: uint64(uintptr(unsafe.Pointer(&values[0]))),
+		userData:      user,
+	}
+
+	return ioctl.Do(v.dev.Fd(), uintptr(ioctlModeAtomicCommit), uintptr(unsafe.Pointer(&a)))
+}
+
+// allocYUV creates a w x h NV12 framebuffer in one dumb buffer, the chroma plane page aligned.
+func (v *viewDRM) allocYUV(fb *yuvFB, w, h int) error {
+	probe, err := mode.CreateFB(v.dev, uint16(w), uint16(h), 8)
+	if err != nil {
+		return err
+	}
+	pitch := int(probe.Pitch)
+	_ = mode.DestroyDumb(v.dev, probe.Handle)
+
+	uv := (pitch*h + 4095) &^ 4095
+	rows := (uv + pitch*h/2 + pitch - 1) / pitch
+
+	d, err := mode.CreateFB(v.dev, uint16(w), uint16(rows), 8)
+	if err != nil {
+		return err
+	}
+	if int(d.Pitch) != pitch {
+		_ = mode.DestroyDumb(v.dev, d.Handle)
+		return fmt.Errorf("dumb pitch changed: %d != %d", d.Pitch, pitch)
+	}
+
+	cmd := drmModeFBCmd2{width: uint32(w), height: uint32(h), pixelFormat: drmFormatNV12}
+	cmd.handles[0], cmd.handles[1] = d.Handle, d.Handle
+	cmd.pitches[0], cmd.pitches[1] = uint32(pitch), uint32(pitch)
+	cmd.offsets[1] = uint32(uv)
+	if err := ioctl.Do(v.dev.Fd(), uintptr(ioctlModeAddFB2), uintptr(unsafe.Pointer(&cmd))); err != nil {
+		_ = mode.DestroyDumb(v.dev, d.Handle)
+		return err
+	}
+
+	offset, err := mode.MapDumb(v.dev, d.Handle)
+	if err != nil {
+		_ = mode.RmFB(v.dev, cmd.fbID)
+		_ = mode.DestroyDumb(v.dev, d.Handle)
+		return err
+	}
+	data, err := unix.Mmap(int(v.dev.Fd()), int64(offset), int(d.Size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		_ = mode.RmFB(v.dev, cmd.fbID)
+		_ = mode.DestroyDumb(v.dev, d.Handle)
+		return err
+	}
+
+	*fb = yuvFB{id: cmd.fbID, handle: d.Handle, data: data, pitch: pitch, uv: uv, w: w, h: h}
+
+	return nil
+}
+
+func (v *viewDRM) freeYUV(fb *yuvFB) {
+	if fb.data == nil {
+		return
+	}
+
+	_ = unix.Munmap(fb.data)
+	_ = mode.RmFB(v.dev, fb.id)
+	_ = mode.DestroyDumb(v.dev, fb.handle)
+	*fb = yuvFB{}
+}
+
+// copyNV12 writes a 4:2:0 picture at an even origin into a w x h NV12 buffer, repeating the last row and column out to its size.
+func copyNV12(dst []byte, pitch, uv, w, h int, src *image.YCbCr, osd *image.Alpha, luma []byte) {
+	x0, y0 := src.Rect.Min.X, src.Rect.Min.Y
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+
+	for y := range h {
+		sy := y0 + min(y, sh-1)
+		ys := src.Y[src.YOffset(x0, sy):][:sw]
+		if osd != nil {
+			ys = brighten(luma[:sw], ys, osd, x0, sy)
+		}
+		row := dst[y*pitch:][:w]
+		copy(row, ys)
+		for x := sw; x < w; x++ {
+			row[x] = row[sw-1]
+		}
+	}
+
+	cw := w / 2
+	for cy := range h / 2 {
+		c := src.COffset(x0, y0+min(2*cy, sh-1))
+		cb, cr := src.Cb[c:c+cw], src.Cr[c:c+cw]
+		row := dst[uv+cy*pitch:][:w]
+		for x := range cw {
+			row[2*x], row[2*x+1] = cb[x], cr[x]
+		}
+	}
 }

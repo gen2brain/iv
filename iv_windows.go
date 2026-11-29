@@ -56,8 +56,11 @@ type View struct {
 	createdHandler       CreatedHandler
 	closedHandler        ClosedHandler
 
+	video video
+
 	mouseIn                   bool
 	imgWidth, imgHeight       int
+	dispWidth, dispHeight     int
 	winWidth, winHeight       int
 	screenWidth, screenHeight int
 }
@@ -207,8 +210,18 @@ func (v *View) Present(ctx context.Context, img image.Image) error {
 	return nil
 }
 
+// PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
+func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
+	return v.Present(ctx, f)
+}
+
 func (v *View) paint(img image.Image) error {
-	hB, err := hBitmapFromImage(img, 96)
+	v.dispWidth, v.dispHeight = 0, 0
+	if f, ok := img.(*Frame); ok {
+		v.dispWidth, v.dispHeight = f.displaySize()
+	}
+
+	hB, err := hBitmapFromImage(img, 96, &v.video)
 	if err != nil {
 		return fmt.Errorf("cannot get bitmap from image: %w", err)
 	}
@@ -296,7 +309,7 @@ func (v *View) Raise() error {
 
 // SetIcon sets the window icon.
 func (v *View) SetIcon(img image.Image) error {
-	color, err := hBitmapFromImage(img, 96)
+	color, err := hBitmapFromImage(img, 96, nil)
 	if err != nil {
 		return err
 	}
@@ -607,9 +620,17 @@ func (v *View) wndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintpt
 		if v.hBitmap != 0 {
 			oldSrc := win.SelectObject(v.srcDC, win.HGDIOBJ(v.hBitmap))
 
-			x := (cw - int32(v.imgWidth)) / 2
-			y := (ch - int32(v.imgHeight)) / 2
-			win.BitBlt(v.memDC, x, y, int32(v.imgWidth), int32(v.imgHeight), v.srcDC, 0, 0, win.SRCCOPY)
+			if v.dispWidth > 0 {
+				r := fitImage(int(cw), int(ch), 0, v.dispWidth, v.dispHeight)
+				win.SetStretchBltMode(v.memDC, win.HALFTONE)
+				win.SetBrushOrgEx(v.memDC, 0, 0, nil)
+				win.StretchBlt(v.memDC, int32(r.Min.X), int32(r.Min.Y), int32(r.Dx()), int32(r.Dy()),
+					v.srcDC, 0, 0, int32(v.imgWidth), int32(v.imgHeight), win.SRCCOPY)
+			} else {
+				x := (cw - int32(v.imgWidth)) / 2
+				y := (ch - int32(v.imgHeight)) / 2
+				win.BitBlt(v.memDC, x, y, int32(v.imgWidth), int32(v.imgHeight), v.srcDC, 0, 0, win.SRCCOPY)
+			}
 
 			win.SelectObject(v.srcDC, oldSrc)
 		}
@@ -698,7 +719,7 @@ func ensureWindowLongBits(hwnd win.HWND, index int32, bits uint32, set bool) err
 	return setAndClearWindowLongBits(hwnd, index, setBits, clearBits)
 }
 
-func hBitmapFromImage(im image.Image, dpi int) (win.HBITMAP, error) {
+func hBitmapFromImage(im image.Image, dpi int, vs *video) (win.HBITMAP, error) {
 	var bi win.BITMAPV5HEADER
 	bi.BiSize = uint32(unsafe.Sizeof(bi))
 	bi.BiWidth = int32(im.Bounds().Dx())
@@ -735,7 +756,7 @@ func hBitmapFromImage(im image.Image, dpi int) (win.HBITMAP, error) {
 	stride := w * 4
 	dst := (*[1 << 30]byte)(lpBits)[: stride*h : stride*h]
 
-	blitImage(dst, w, image.Rect(0, 0, w, h), im, true)
+	blitImage(dst, w, image.Rect(0, 0, w, h), im, true, vs)
 
 	return hBitmap, nil
 }

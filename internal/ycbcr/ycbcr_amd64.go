@@ -5,28 +5,28 @@ package ycbcr
 import "golang.org/x/sys/cpu"
 
 //go:noescape
-func rgbaAVX2(dst, y, cb, cr *byte, n int) int
+func rgbaAVX2(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func bgraAVX2(dst, y, cb, cr *byte, n int) int
+func bgraAVX2(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func rgba2AVX2(dst, y, cb, cr *byte, n int) int
+func rgba2AVX2(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func bgra2AVX2(dst, y, cb, cr *byte, n int) int
+func bgra2AVX2(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func rgbaSSE41(dst, y, cb, cr *byte, n int) int
+func rgbaSSE41(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func bgraSSE41(dst, y, cb, cr *byte, n int) int
+func bgraSSE41(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func rgba2SSE41(dst, y, cb, cr *byte, n int) int
+func rgba2SSE41(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 //go:noescape
-func bgra2SSE41(dst, y, cb, cr *byte, n int) int
+func bgra2SSE41(dst, y, cb, cr *byte, n int, m *Matrix) int
 
 var impls = []impl{
 	{"avx2", cpu.X86.HasAVX2, rgbaAVX2, bgraAVX2, rgba2AVX2, bgra2AVX2},

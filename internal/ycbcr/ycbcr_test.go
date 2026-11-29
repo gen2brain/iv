@@ -2,21 +2,32 @@ package ycbcr
 
 import (
 	"bytes"
+	"fmt"
 	"image/color"
 	"testing"
 )
 
-func reference(dst, y, cb, cr []byte, half, bgra bool) {
+func matrices() map[string]Matrix {
+	out := map[string]Matrix{"std": Std}
+	for _, mat := range []int{601, 709, 2020} {
+		out[fmt.Sprint(mat, " limited")] = NewMatrix(mat, false)
+		out[fmt.Sprint(mat, " full")] = NewMatrix(mat, true)
+	}
+
+	return out
+}
+
+func reference(m *Matrix, dst, y, cb, cr []byte, half, bgra bool) {
 	for i := range y {
 		c := i
 		if half {
 			c = i / 2
 		}
-		put(dst[4*i:], y[i], cb[c], cr[c], bgra)
+		m.put(dst[4*i:], y[i], cb[c], cr[c], bgra)
 	}
 }
 
-func check(t *testing.T, name string, conv func(dst, y, cb, cr []byte, bgra bool), half bool) {
+func check(t *testing.T, name string, m *Matrix, conv func(dst, y, cb, cr []byte, bgra bool), half bool) {
 	t.Helper()
 
 	y := make([]byte, 256)
@@ -35,7 +46,7 @@ func check(t *testing.T, name string, conv func(dst, y, cb, cr []byte, bgra bool
 					cb[i], cr[i] = byte(b), byte(r)
 				}
 				conv(got, y, cb, cr, bgra)
-				reference(want, y, cb, cr, half, bgra)
+				reference(m, want, y, cb, cr, half, bgra)
 				if !bytes.Equal(got, want) {
 					t.Fatalf("%s bgra=%v cb=%d cr=%d: mismatch", name, bgra, b, r)
 				}
@@ -51,18 +62,20 @@ func TestRowExhaustive(t *testing.T) {
 			continue
 		}
 
-		check(t, k.name, func(dst, y, cb, cr []byte, bgra bool) {
-			n := run(k, dst, y, cb, cr, len(y), bgra, false)
-			for i := n; i < len(y); i++ {
-				put(dst[4*i:], y[i], cb[i], cr[i], bgra)
-			}
-		}, false)
-		check(t, k.name+"/half", func(dst, y, cb, cr []byte, bgra bool) {
-			n := run(k, dst, y, cb, cr, len(y), bgra, true)
-			for i := n; i < len(y); i++ {
-				put(dst[4*i:], y[i], cb[i/2], cr[i/2], bgra)
-			}
-		}, true)
+		for name, m := range matrices() {
+			check(t, k.name+"/"+name, &m, func(dst, y, cb, cr []byte, bgra bool) {
+				n := run(k, &m, dst, y, cb, cr, len(y), bgra, false)
+				for i := n; i < len(y); i++ {
+					m.put(dst[4*i:], y[i], cb[i], cr[i], bgra)
+				}
+			}, false)
+			check(t, k.name+"/"+name+"/half", &m, func(dst, y, cb, cr []byte, bgra bool) {
+				n := run(k, &m, dst, y, cb, cr, len(y), bgra, true)
+				for i := n; i < len(y); i++ {
+					m.put(dst[4*i:], y[i], cb[i/2], cr[i/2], bgra)
+				}
+			}, true)
+		}
 	}
 }
 
@@ -75,31 +88,68 @@ func TestRowLengths(t *testing.T) {
 			y[i], cb[i], cr[i] = byte(i*37), byte(i*91+5), byte(255-i*53)
 		}
 
-		for _, bgra := range []bool{false, true} {
-			got := make([]byte, 4*n)
-			want := make([]byte, 4*n)
+		for name, m := range matrices() {
+			for _, bgra := range []bool{false, true} {
+				got := make([]byte, 4*n)
+				want := make([]byte, 4*n)
 
-			Row(got, y, cb, cr, bgra)
-			reference(want, y, cb, cr, false, bgra)
-			if !bytes.Equal(got, want) {
-				t.Fatalf("Row n=%d bgra=%v: mismatch", n, bgra)
-			}
+				m.Row(got, y, cb, cr, bgra)
+				reference(&m, want, y, cb, cr, false, bgra)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("Row %s n=%d bgra=%v: mismatch", name, n, bgra)
+				}
 
-			Row2(got, y, cb[:(n+1)/2], cr[:(n+1)/2], bgra)
-			reference(want, y, cb, cr, true, bgra)
-			if !bytes.Equal(got, want) {
-				t.Fatalf("Row2 n=%d bgra=%v: mismatch", n, bgra)
+				m.Row2(got, y, cb[:(n+1)/2], cr[:(n+1)/2], bgra)
+				reference(&m, want, y, cb, cr, true, bgra)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("Row2 %s n=%d bgra=%v: mismatch", name, n, bgra)
+				}
 			}
 		}
 	}
 }
 
-func TestPutMatchesColor(t *testing.T) {
+func TestStdMatchesColor(t *testing.T) {
 	p := make([]byte, 4)
-	put(p, 200, 30, 220, false)
-	r, g, b := color.YCbCrToRGB(200, 30, 220)
-	if p[0] != r || p[1] != g || p[2] != b || p[3] != 0xff {
-		t.Fatalf("put = %v, want %d %d %d 255", p, r, g, b)
+	for i := range 1 << 24 {
+		y, cb, cr := byte(i>>16), byte(i>>8), byte(i)
+		Std.put(p, y, cb, cr, false)
+		r, g, b := color.YCbCrToRGB(y, cb, cr)
+		if p[0] != r || p[1] != g || p[2] != b || p[3] != 0xff {
+			t.Fatalf("put(%d, %d, %d) = %v, want %d %d %d 255", y, cb, cr, p, r, g, b)
+		}
+	}
+}
+
+func TestMatrixReference(t *testing.T) {
+	for _, c := range []struct {
+		mat    int
+		kr, kb float64
+	}{{601, 0.299, 0.114}, {709, 0.2126, 0.0722}, {2020, 0.2627, 0.0593}} {
+		for _, full := range []bool{false, true} {
+			m := NewMatrix(c.mat, full)
+			sy, sc, off := 255.0/219, 255.0/224, 16.0
+			if full {
+				sy, sc, off = 1, 1, 0
+			}
+			kg := 1 - c.kr - c.kb
+			p := make([]byte, 4)
+			for i := 0; i < 1<<24; i += 97 {
+				y, cb, cr := float64(i>>16), float64(i>>8&0xff)-128, float64(i&0xff)-128
+				yy := sy * (y - off)
+				want := []float64{
+					yy + sc*2*(1-c.kr)*cr,
+					yy - sc*2*(1-c.kb)*c.kb/kg*cb - sc*2*(1-c.kr)*c.kr/kg*cr,
+					yy + sc*2*(1-c.kb)*cb,
+				}
+				m.put(p, byte(i>>16), byte(i>>8), byte(i), false)
+				for ch, w := range want {
+					if d := float64(p[ch]) - min(max(w, 0), 255); d > 1 || d < -1 {
+						t.Fatalf("%d full=%v ycbcr=%06x ch%d = %d, want %.2f", c.mat, full, i, ch, p[ch], w)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -113,7 +163,7 @@ func BenchmarkRow2(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		for r := 0; r < 1080; r++ {
-			Row2(dst, y, cb, cr, true)
+			Std.Row2(dst, y, cb, cr, true)
 		}
 	}
 }
@@ -129,7 +179,7 @@ func BenchmarkDrawEquivalent(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for r := 0; r < 1080; r++ {
 			for x := 0; x < w; x++ {
-				put(dst[4*x:], y[x], cb[x/2], cr[x/2], true)
+				Std.put(dst[4*x:], y[x], cb[x/2], cr[x/2], true)
 			}
 		}
 	}

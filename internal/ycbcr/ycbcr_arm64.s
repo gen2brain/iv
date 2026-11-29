@@ -15,18 +15,21 @@
 	MOVD cr+24(FP), R3;   \
 	MOVD n+32(FP), R4;    \
 	MOVD R4, R6;          \
-	MOVD $91881, R5;      \
+	MOVD m+40(FP), R7;    \
+	MOVW 0(R7), R5;       \
+	VDUP R5, V22.S4;      \
+	MOVW 4(R7), R5;       \
 	VDUP R5, V16.S4;      \
-	MOVD $22554, R5;      \
+	MOVW 8(R7), R5;       \
 	VDUP R5, V17.S4;      \
-	MOVD $46802, R5;      \
+	MOVW 12(R7), R5;      \
 	VDUP R5, V18.S4;      \
-	MOVD $116130, R5;     \
+	MOVW 16(R7), R5;      \
 	VDUP R5, V19.S4;      \
+	MOVW 20(R7), R5;      \
+	VDUP R5, V23.S4;      \
 	MOVD $128, R5;        \
 	VDUP R5, V20.S4;      \
-	MOVD $65793, R5;      \
-	VDUP R5, V22.S4;      \
 	VMOVI $255, V21.B16
 
 #define LOAD_C1 \
@@ -47,6 +50,8 @@
 	VUXTL2 V6.H8, V5.S4;          \
 	MUL4S(22, 4, 4);              \
 	MUL4S(22, 5, 5);              \
+	VADD   V23.S4, V4.S4, V4.S4;  \
+	VADD   V23.S4, V5.S4, V5.S4;  \
 	VUXTL  V1.B8, V6.H8;          \
 	VUXTL  V6.H4, V7.S4;          \
 	VUXTL2 V6.H8, V8.S4;          \
@@ -79,10 +84,10 @@
 	MUL4S(17, 8, 12);             \
 	MUL4S(18, 9, 13);             \
 	MUL4S(18, 10, 14);            \
-	VSUB   V11.S4, V4.S4, V15.S4; \
-	VSUB   V13.S4, V15.S4, V15.S4; \
-	VSUB   V12.S4, V5.S4, V11.S4; \
-	VSUB   V14.S4, V11.S4, V11.S4; \
+	VADD   V11.S4, V4.S4, V15.S4; \
+	VADD   V13.S4, V15.S4, V15.S4; \
+	VADD   V12.S4, V5.S4, V11.S4; \
+	VADD   V14.S4, V11.S4, V11.S4; \
 	SSHR4S(16, 15, 15);           \
 	SSHR4S(16, 11, 11);           \
 	UQXTN4H(15, 13);              \
@@ -103,21 +108,21 @@ loop:                        \
 	B    loop;               \
 done:                        \
 	SUB  R4, R6, R6;         \
-	MOVD R6, ret+40(FP);     \
+	MOVD R6, ret+48(FP);     \
 	RET
 
-// func rgbaNEON(dst, y, cb, cr *byte, n int) int
-TEXT ·rgbaNEON(SB), NOSPLIT, $0-48
+// func rgbaNEON(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·rgbaNEON(SB), NOSPLIT, $0-56
 	KERNEL(LOAD_C1, 0, 2, rgbaNEONloop, rgbaNEONdone)
 
-// func bgraNEON(dst, y, cb, cr *byte, n int) int
-TEXT ·bgraNEON(SB), NOSPLIT, $0-48
+// func bgraNEON(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·bgraNEON(SB), NOSPLIT, $0-56
 	KERNEL(LOAD_C1, 2, 0, bgraNEONloop, bgraNEONdone)
 
-// func rgba2NEON(dst, y, cb, cr *byte, n int) int
-TEXT ·rgba2NEON(SB), NOSPLIT, $0-48
+// func rgba2NEON(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·rgba2NEON(SB), NOSPLIT, $0-56
 	KERNEL(LOAD_C2, 0, 2, rgba2NEONloop, rgba2NEONdone)
 
-// func bgra2NEON(dst, y, cb, cr *byte, n int) int
-TEXT ·bgra2NEON(SB), NOSPLIT, $0-48
+// func bgra2NEON(dst, y, cb, cr *byte, n int, m *Matrix) int
+TEXT ·bgra2NEON(SB), NOSPLIT, $0-56
 	KERNEL(LOAD_C2, 2, 0, bgra2NEONloop, bgra2NEONdone)
