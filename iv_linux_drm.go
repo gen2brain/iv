@@ -220,20 +220,27 @@ func (v *viewDRM) Display(ctx context.Context, img image.Image, args ...any) err
 	return v.run(ctx, nil, nil, nil)
 }
 
-// Present draws img and waits until the page flip to it has completed, or ctx is done.
+// Present draws img on every head not still flipping and waits for the first head's page flip, or ctx is done.
 func (v *viewDRM) Present(ctx context.Context, img image.Image) error {
-	v.show(img)
+	v.last = img
+	for j := range v.msets {
+		if j == 0 || !v.msets[j].flipping {
+			v.render(&v.msets[j], img)
+		}
+	}
+
+	pace := &v.msets[0]
 
 	var wake <-chan time.Time
 	ticked := true
-	if !v.flipping() {
+	if !pace.flipping {
 		t := time.NewTimer(v.nextTick())
 		defer t.Stop()
 		wake = t.C
 		ticked = false
 	}
 
-	return v.run(ctx, func() bool { return ticked && !v.flipping() }, func() { ticked = true }, wake)
+	return v.run(ctx, func() bool { return ticked && !pace.flipping }, func() { ticked = true }, wake)
 }
 
 // PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
@@ -585,10 +592,6 @@ func (v *viewDRM) flipDone(crtc uint32, ok bool) {
 			v.msets[j].noFlip = true
 		}
 	}
-}
-
-func (v *viewDRM) flipping() bool {
-	return slices.ContainsFunc(v.msets, func(ms mset) bool { return ms.flipping })
 }
 
 // readFlips forwards page-flip completion events from the DRM device.
@@ -1249,6 +1252,7 @@ type drmPlane struct {
 	rect     image.Rectangle
 	title    string
 	rejected map[planeKey]bool
+	halved   map[planeKey]bool
 }
 
 type planeKey struct {
@@ -1334,7 +1338,7 @@ func (v *viewDRM) overlayPlane(id uint32, crtcIndex int) *drmPlane {
 	}
 
 	props, values := v.objectProps(id, drmModeObjectPlane)
-	p := &drmPlane{id: id, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}}
+	p := &drmPlane{id: id, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}, halved: map[planeKey]bool{}}
 
 	isOverlay := false
 	for i, pid := range props {
@@ -1470,26 +1474,59 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 
 	v.waitFlip(ms)
 
-	fb := &p.fbs[p.next]
-	sw, sh := (f.Rect.Dx()+1)&^1, (f.Rect.Dy()+1)&^1
-	if fb.data == nil || fb.w != sw || fb.h != sh {
-		v.freeYUV(fb)
-		if err := v.allocYUV(fb, sw, sh); err != nil {
+	half := p.halved[key]
+	for {
+		err := v.commitPlane(ms, f, r, enc, half)
+		if err == nil {
+			break
+		}
+		if half || !errors.Is(err, unix.ERANGE) {
 			p.rejected[key] = true
 			return false
 		}
+		half = true
+		p.halved[key] = true
 	}
 
-	if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
-		v.video.luma = make([]byte, f.Rect.Dx())
+	ms.flipping = true
+	p.on = true
+	p.next = 1 - p.next
+
+	return true
+}
+
+// commitPlane uploads f, halved in each direction when half is set, and flips the plane to it scaled to r.
+func (v *viewDRM) commitPlane(ms *mset, f *Frame, r image.Rectangle, enc uint64, half bool) error {
+	p := ms.plane
+
+	srcW, srcH := f.Rect.Dx(), f.Rect.Dy()
+	if half {
+		srcW, srcH = (srcW+1)/2, (srcH+1)/2
 	}
-	copyNV12(fb.data, fb.pitch, fb.uv, sw, sh, f.YCbCr, f.OSD, v.video.luma)
+
+	fb := &p.fbs[p.next]
+	sw, sh := (srcW+1)&^1, (srcH+1)&^1
+	if fb.data == nil || fb.w != sw || fb.h != sh {
+		v.freeYUV(fb)
+		if err := v.allocYUV(fb, sw, sh); err != nil {
+			return err
+		}
+	}
+
+	if f.OSD != nil && len(v.video.luma) < 2*f.Rect.Dx() {
+		v.video.luma = make([]byte, 2*f.Rect.Dx())
+	}
+	if half {
+		copyNV12Half(fb.data, fb.pitch, fb.uv, sw, sh, f.YCbCr, f.OSD, v.video.luma)
+	} else {
+		copyNV12(fb.data, fb.pitch, fb.uv, sw, sh, f.YCbCr, f.OSD, v.video.luma)
+	}
 
 	props := []uint32{p.props["FB_ID"], p.props["CRTC_ID"],
 		p.props["SRC_X"], p.props["SRC_Y"], p.props["SRC_W"], p.props["SRC_H"],
 		p.props["CRTC_X"], p.props["CRTC_Y"], p.props["CRTC_W"], p.props["CRTC_H"]}
 	values := []uint64{uint64(fb.id), uint64(ms.mode.Crtc),
-		0, 0, uint64(f.Rect.Dx()) << 16, uint64(f.Rect.Dy()) << 16,
+		0, 0, uint64(srcW) << 16, uint64(srcH) << 16,
 		uint64(int64(r.Min.X)), uint64(int64(r.Min.Y)), uint64(r.Dx()), uint64(r.Dy())}
 	if id := p.props["COLOR_ENCODING"]; id != 0 && len(p.enc) > 0 {
 		props, values = append(props, id), append(values, enc)
@@ -1502,16 +1539,7 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 		props, values = append(props, id), append(values, rv)
 	}
 
-	if err := v.atomicPlane(p.id, props, values, drmModeAtomicNonblock|drmModePageFlipEvent, uint64(ms.mode.Crtc)); err != nil {
-		p.rejected[key] = true
-		return false
-	}
-
-	ms.flipping = true
-	p.on = true
-	p.next = 1 - p.next
-
-	return true
+	return v.atomicPlane(p.id, props, values, drmModeAtomicNonblock|drmModePageFlipEvent, uint64(ms.mode.Crtc))
 }
 
 func (v *viewDRM) hidePlane(ms *mset) {

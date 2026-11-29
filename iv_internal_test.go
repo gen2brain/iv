@@ -413,7 +413,11 @@ func TestCopyNV12(t *testing.T) {
 			uv := pitch*h + 10
 			dst := make([]byte, uv+pitch*h/2)
 
-			copyNV12(dst, pitch, uv, w, h, src, o, make([]byte, r.Dx()))
+			var buf []byte
+			if o != nil {
+				buf = make([]byte, r.Dx())
+			}
+			copyNV12(dst, pitch, uv, w, h, src, o, buf)
 
 			for py := range h {
 				for px := range w {
@@ -429,6 +433,74 @@ func TestCopyNV12(t *testing.T) {
 					ci := uv + (py/2)*pitch + px/2*2
 					if dst[ci] != c.Cb || dst[ci+1] != c.Cr {
 						t.Fatalf("%v: CbCr at %d,%d = %d %d, want %d %d", r, px, py, dst[ci], dst[ci+1], c.Cb, c.Cr)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCopyNV12Half(t *testing.T) {
+	full := image.NewYCbCr(image.Rect(0, 0, 27, 19), image.YCbCrSubsampleRatio420)
+	for i := range full.Y {
+		full.Y[i] = byte(i*7 + 3)
+	}
+	for i := range full.Cb {
+		full.Cb[i], full.Cr[i] = byte(i*13+1), byte(255-i*29)
+	}
+	osd := image.NewAlpha(image.Rect(4, 3, 11, 8))
+	for i := range osd.Pix {
+		osd.Pix[i] = byte(40 + i*9)
+	}
+
+	luma := func(src *image.YCbCr, o *image.Alpha, x, y int) int {
+		x, y = min(x, src.Rect.Max.X-1), min(y, src.Rect.Max.Y-1)
+		v := src.YCbCrAt(x, y).Y
+		if o != nil {
+			v += byte((int(255-v)*int(o.AlphaAt(x, y).A) + 127) / 255)
+		}
+
+		return int(v)
+	}
+
+	for _, r := range []image.Rectangle{full.Rect, image.Rect(2, 2, 26, 18), image.Rect(2, 4, 21, 15), image.Rect(4, 2, 25, 19)} {
+		for _, o := range []*image.Alpha{nil, osd} {
+			src := full.SubImage(r).(*image.YCbCr)
+			w, h := ((r.Dx()+1)/2+1)&^1, ((r.Dy()+1)/2+1)&^1
+			pitch := w + 6
+			uv := pitch*h + 10
+			dst := make([]byte, uv+pitch*h/2)
+
+			var buf []byte
+			if o != nil {
+				buf = make([]byte, 2*r.Dx())
+			}
+			copyNV12Half(dst, pitch, uv, w, h, src, o, buf)
+
+			for py := range h {
+				for px := range w {
+					x, y := r.Min.X+min(2*px, r.Dx()-1), r.Min.Y+min(2*py, r.Dy()-1)
+					x1, y1 := r.Min.X+min(2*px+1, r.Dx()-1), r.Min.Y+min(2*py+1, r.Dy()-1)
+					want := (luma(src, o, x, y) + luma(src, o, x1, y) + luma(src, o, x, y1) + luma(src, o, x1, y1) + 2) >> 2
+					if got := int(dst[py*pitch+px]); got != want {
+						t.Fatalf("%v osd=%v: Y at %d,%d = %d, want %d", r, o != nil, px, py, got, want)
+					}
+				}
+			}
+
+			cw := (r.Dx() + 1) / 2
+			for cy := range h / 2 {
+				for cx := range w / 2 {
+					var cb, cr int
+					for _, d := range [][2]int{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+						xx := r.Min.X + 2*min(2*cx+d[0], cw-1)
+						yy := r.Min.Y + min(4*cy+2*d[1], r.Dy()-1)
+						c := src.YCbCrAt(xx, yy)
+						cb, cr = cb+int(c.Cb), cr+int(c.Cr)
+					}
+					ci := uv + cy*pitch + 2*cx
+					if int(dst[ci]) != (cb+2)>>2 || int(dst[ci+1]) != (cr+2)>>2 {
+						t.Fatalf("%v: CbCr at %d,%d = %d %d, want %d %d", r, cx, cy, dst[ci], dst[ci+1], (cb+2)>>2, (cr+2)>>2)
 					}
 				}
 			}

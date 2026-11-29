@@ -149,7 +149,7 @@ func TestDRMFlipEvents(t *testing.T) {
 		}
 	}
 
-	if v.flipping() {
+	if v.msets[0].flipping || v.msets[1].flipping {
 		t.Fatal("still flipping after both flips completed")
 	}
 

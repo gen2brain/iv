@@ -578,6 +578,43 @@ func copyNV12(dst []byte, pitch, uv, w, h int, src *image.YCbCr, osd *image.Alph
 	}
 }
 
+// copyNV12Half writes a 4:2:0 picture at an even origin into a w x h NV12 buffer at half its size, averaging 2x2 blocks.
+func copyNV12Half(dst []byte, pitch, uv, w, h int, src *image.YCbCr, osd *image.Alpha, luma []byte) {
+	x0, y0 := src.Rect.Min.X, src.Rect.Min.Y
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+
+	line := func(y, buf int) []byte {
+		sy := y0 + min(y, sh-1)
+		ys := src.Y[src.YOffset(x0, sy):][:sw]
+		if osd != nil {
+			ys = brighten(luma[buf*sw:][:sw], ys, osd, x0, sy)
+		}
+
+		return ys
+	}
+
+	for y := range h {
+		a, b := line(2*y, 0), line(2*y+1, 1)
+		row := dst[y*pitch:][:w]
+		for x := range w {
+			i, j := min(2*x, sw-1), min(2*x+1, sw-1)
+			row[x] = byte((int(a[i]) + int(a[j]) + int(b[i]) + int(b[j]) + 2) >> 2)
+		}
+	}
+
+	cw := (sw + 1) / 2
+	for cy := range h / 2 {
+		c0 := src.COffset(x0, y0+min(4*cy, sh-1))
+		c1 := src.COffset(x0, y0+min(4*cy+2, sh-1))
+		row := dst[uv+cy*pitch:][:w]
+		for x := range w / 2 {
+			i, j := min(2*x, cw-1), min(2*x+1, cw-1)
+			row[2*x] = byte((int(src.Cb[c0+i]) + int(src.Cb[c0+j]) + int(src.Cb[c1+i]) + int(src.Cb[c1+j]) + 2) >> 2)
+			row[2*x+1] = byte((int(src.Cr[c0+i]) + int(src.Cr[c0+j]) + int(src.Cr[c1+i]) + int(src.Cr[c1+j]) + 2) >> 2)
+		}
+	}
+}
+
 // barRects returns the parts of a w x h area outside r.
 func barRects(w, h int, r image.Rectangle) []image.Rectangle {
 	if r.Empty() {
