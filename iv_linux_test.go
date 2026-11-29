@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -262,6 +263,83 @@ func TestCopyXv(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestFeedbackLinearNV12(t *testing.T) {
+	entry := func(format uint32, modifier uint64) []byte {
+		b := make([]byte, 16)
+		binary.NativeEndian.PutUint32(b, format)
+		binary.NativeEndian.PutUint64(b[8:], modifier)
+		return b
+	}
+	table := slices.Concat(entry(0x34325258, 0), entry(drmFormatNV12, 0x0100000000000001), entry(drmFormatNV12, 0))
+	index := func(i ...uint16) []byte {
+		b := make([]byte, 2*len(i))
+		for k, v := range i {
+			binary.NativeEndian.PutUint16(b[2*k:], v)
+		}
+		return b
+	}
+
+	for _, c := range []struct {
+		idx  []byte
+		want bool
+	}{
+		{index(0, 1), false},
+		{index(2), true},
+		{index(0, 1, 2), true},
+		{index(7), false},
+		{index(), false},
+	} {
+		if got := feedbackHasLinearNV12(table, c.idx); got != c.want {
+			t.Errorf("indices %v: %v, want %v", c.idx, got, c.want)
+		}
+	}
+}
+
+func TestWaylandYUVMode(t *testing.T) {
+	frame := func(ratio image.YCbCrSubsampleRatio, r image.Rectangle, matrix int, full bool) *Frame {
+		return &Frame{YCbCr: image.NewYCbCr(image.Rect(0, 0, 64, 48), ratio).SubImage(r).(*image.YCbCr), Matrix: matrix, FullRange: full}
+	}
+	f709 := frame(image.YCbCrSubsampleRatio420, image.Rect(0, 0, 64, 48), 709, false)
+
+	if k := colorKey(f709); k != [2]uint32{2, 2} {
+		t.Fatalf("colorKey 709 limited = %v", k)
+	}
+	if k := colorKey(frame(image.YCbCrSubsampleRatio420, image.Rect(0, 0, 8, 8), 0, true)); k != [2]uint32{4, 1} {
+		t.Fatalf("colorKey default full = %v", k)
+	}
+	if k := colorKey(frame(image.YCbCrSubsampleRatio420, image.Rect(0, 0, 8, 8), 2020, false)); k != [2]uint32{6, 2} {
+		t.Fatalf("colorKey 2020 limited = %v", k)
+	}
+
+	all := map[[2]uint32]bool{}
+	for _, c := range []uint32{2, 4, 6} {
+		for _, r := range []uint32{1, 2} {
+			all[[2]uint32{c, r}] = true
+		}
+	}
+
+	for _, c := range []struct {
+		name string
+		y    wlYUV
+		f    *Frame
+		want int
+	}{
+		{"shm", wlYUV{shm: true, hasCRM: true, matrices: all}, f709, yuvShm},
+		{"shm before dmabuf", wlYUV{shm: true, linear: true, hasCRM: true, matrices: all}, f709, yuvShm},
+		{"dmabuf", wlYUV{linear: true, hasCRM: true, matrices: all}, f709, yuvDmabuf},
+		{"dmabuf failed", wlYUV{linear: true, failed: true, hasCRM: true, matrices: all}, f709, yuvNone},
+		{"no color representation", wlYUV{shm: true, linear: true}, f709, yuvNone},
+		{"matrix not offered", wlYUV{shm: true, hasCRM: true, matrices: map[[2]uint32]bool{{1, 1}: true}}, f709, yuvNone},
+		{"4:4:4", wlYUV{shm: true, hasCRM: true, matrices: all}, frame(image.YCbCrSubsampleRatio444, image.Rect(0, 0, 64, 48), 709, false), yuvNone},
+		{"odd origin", wlYUV{shm: true, hasCRM: true, matrices: all}, frame(image.YCbCrSubsampleRatio420, image.Rect(1, 0, 64, 48), 709, false), yuvNone},
+		{"nothing offered", wlYUV{hasCRM: true, matrices: all}, f709, yuvNone},
+	} {
+		if got := c.y.mode(c.f); got != c.want {
+			t.Errorf("%s: mode %d, want %d", c.name, got, c.want)
 		}
 	}
 }

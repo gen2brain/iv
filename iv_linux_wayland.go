@@ -29,10 +29,11 @@ type shmBuf struct {
 }
 
 type shmPool struct {
-	fd   int
-	data []byte
-	bufs []*shmBuf
-	w, h int
+	fd     int
+	data   []byte
+	bufs   []*shmBuf
+	w, h   int
+	format wl.ShmFormat
 }
 
 type wlCanvas struct {
@@ -92,6 +93,8 @@ type viewWayland struct {
 	vport         wp.Viewport
 	hasVSurf      bool
 	vShown        bool
+	vMode         int
+	yuv           wlYUV
 	vRect         image.Rectangle
 	fresh         bool
 
@@ -165,6 +168,7 @@ func newWayland(opts Options) (*viewWayland, error) {
 	}
 
 	var compositor, shm, wmBase bool
+	var dmaName, dmaVersion uint32
 	var deco zxdg.DecorationManagerV1
 	var hasDeco bool
 	formats := make(map[wl.ShmFormat]bool)
@@ -206,6 +210,10 @@ func newWayland(opts Options) (*viewWayland, error) {
 			case "wl_subcompositor":
 				v.subcomp = wl.Subcompositor(self.Bind(name, &wl.SubcompositorInterface, version))
 				v.hasSubcomp = true
+			case "zwp_linux_dmabuf_v1":
+				dmaName, dmaVersion = name, version
+			case "wp_color_representation_manager_v1":
+				v.yuv.bindColorRepresentation(self, name)
 			case "wp_viewporter":
 				v.viewporter = wp.Viewporter(self.Bind(name, &wp.ViewporterInterface, version))
 				v.hasViewporter = true
@@ -229,6 +237,10 @@ func newWayland(opts Options) (*viewWayland, error) {
 	}
 
 	v.useXBGR = formats[wl.ShmFormatXbgr8888]
+	v.yuv.shm = formats[wlShmNV12]
+	if dmaName != 0 {
+		v.yuv.bindDmabuf(v.display, registry, dmaName, dmaVersion)
+	}
 	v.format = wl.ShmFormatXrgb8888
 	if v.useXBGR {
 		v.format = wl.ShmFormatXbgr8888
@@ -321,6 +333,12 @@ func (v *viewWayland) FramePath() string {
 		return ""
 	}
 	if v.vShown {
+		switch v.vMode {
+		case yuvShm:
+			return "wl_shm NV12"
+		case yuvDmabuf:
+			return "dmabuf NV12"
+		}
 		return "wp_viewporter"
 	}
 
@@ -468,22 +486,66 @@ func (v *viewWayland) renderVideo(f *Frame, r image.Rectangle) error {
 		v.hasVSurf = true
 	}
 
-	if err := v.vpool.ensure(v.shm, sw, sh, v.format); err != nil {
-		return err
+	v.vMode = v.yuv.mode(f)
+	if v.vMode == yuvDmabuf {
+		ready, err := v.yuv.ensure((sw+1)&^1, (sh+1)&^1)
+		if err != nil {
+			v.yuv.failed = true
+		}
+		if !ready {
+			v.vMode = yuvNone
+		}
 	}
 
-	b := v.vpool.acquire()
-	if b == nil {
-		return nil
+	bw, bh := sw, sh
+	if v.vMode != yuvNone {
+		bw, bh = (sw+1)&^1, (sh+1)&^1
+		if f.OSD != nil && len(v.video.luma) < sw {
+			v.video.luma = make([]byte, sw)
+		}
 	}
 
-	blitImage(b.data, sw, image.Rect(0, 0, sw, sh), f, !v.useXBGR, &v.video)
-	b.busy = true
+	var buf wl.Buffer
+	switch v.vMode {
+	case yuvDmabuf:
+		b := v.yuv.pool.acquire()
+		if b == nil {
+			v.requestFrame(v.vsurf)
+			v.vsurf.Commit()
+			return nil
+		}
+		b.write(f, bw, bh, v.video.luma)
+		b.busy = true
+		buf = b.wl
+	case yuvShm:
+		if err := v.vpool.ensure(v.shm, bw, bh, wlShmNV12); err != nil {
+			return err
+		}
+		b := v.vpool.acquire()
+		copyNV12(b.data, bw, bw*bh, bw, bh, f.YCbCr, f.OSD, v.video.luma)
+		b.busy = true
+		buf = b.wl
+	default:
+		if err := v.vpool.ensure(v.shm, sw, sh, v.format); err != nil {
+			return err
+		}
+		b := v.vpool.acquire()
+		blitImage(b.data, sw, image.Rect(0, 0, sw, sh), f, !v.useXBGR, &v.video)
+		b.busy = true
+		buf = b.wl
+	}
+
+	if v.vMode == yuvNone {
+		v.yuv.untag()
+	} else {
+		v.yuv.tag(v.vsurf, f)
+	}
 
 	v.vsub.SetPosition(int32(r.Min.X), int32(r.Min.Y))
+	v.vport.SetSource(0, 0, float64(sw), float64(sh))
 	v.vport.SetDestination(int32(r.Dx()), int32(r.Dy()))
-	v.vsurf.Attach(b.wl, 0, 0)
-	v.vsurf.DamageBuffer(0, 0, int32(sw), int32(sh))
+	v.vsurf.Attach(buf, 0, 0)
+	v.vsurf.DamageBuffer(0, 0, int32(bw), int32(bh))
 	v.requestFrame(v.vsurf)
 	v.vsurf.Commit()
 	v.vShown = true
@@ -546,7 +608,7 @@ func (c *wlCanvas) Set(x, y int, clr color.Color) {
 }
 
 func (p *shmPool) ensure(shm wl.Shm, w, h int, format wl.ShmFormat) error {
-	if p.bufs != nil && p.w == w && p.h == h {
+	if p.bufs != nil && p.w == w && p.h == h && p.format == format {
 		return nil
 	}
 
@@ -554,6 +616,9 @@ func (p *shmPool) ensure(shm wl.Shm, w, h int, format wl.ShmFormat) error {
 
 	stride := w * 4
 	frame := stride * h
+	if format == wlShmNV12 {
+		stride, frame = w, w*h*3/2
+	}
 	total := frame * nbuf
 
 	fd, err := unix.MemfdCreate("iv", 0)
@@ -593,6 +658,7 @@ func (p *shmPool) ensure(shm wl.Shm, w, h int, format wl.ShmFormat) error {
 	p.data = data
 	p.w = w
 	p.h = h
+	p.format = format
 
 	return nil
 }
@@ -1057,6 +1123,7 @@ func (v *viewWayland) Close() error {
 	}
 
 	v.destroyIcon()
+	v.yuv.close()
 	if v.hasVSurf {
 		v.vport.Destroy()
 		v.vsub.Destroy()
