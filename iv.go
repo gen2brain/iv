@@ -548,6 +548,35 @@ func fillPixels(data []byte, px [4]byte) {
 	}
 }
 
+// copyNV12 writes a 4:2:0 picture at an even origin into a w x h NV12 buffer, repeating the last row and column out to its size.
+func copyNV12(dst []byte, pitch, uv, w, h int, src *image.YCbCr, osd *image.Alpha, luma []byte) {
+	x0, y0 := src.Rect.Min.X, src.Rect.Min.Y
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+
+	for y := range h {
+		sy := y0 + min(y, sh-1)
+		ys := src.Y[src.YOffset(x0, sy):][:sw]
+		if osd != nil {
+			ys = brighten(luma[:sw], ys, osd, x0, sy)
+		}
+		row := dst[y*pitch:][:w]
+		copy(row, ys)
+		for x := sw; x < w; x++ {
+			row[x] = row[sw-1]
+		}
+	}
+
+	cw := w / 2
+	for cy := range h / 2 {
+		c := src.COffset(x0, y0+min(2*cy, sh-1))
+		cb, cr := src.Cb[c:c+cw], src.Cr[c:c+cw]
+		row := dst[uv+cy*pitch:][:w]
+		for x := range cw {
+			row[2*x], row[2*x+1] = cb[x], cr[x]
+		}
+	}
+}
+
 // barRects returns the parts of a w x h area outside r.
 func barRects(w, h int, r image.Rectangle) []image.Rectangle {
 	if r.Empty() {

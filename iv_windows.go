@@ -56,7 +56,10 @@ type View struct {
 	createdHandler       CreatedHandler
 	closedHandler        ClosedHandler
 
-	video video
+	video    video
+	d3d      d3dVideo
+	d3dFrame *Frame
+	bgColor  [4]float32
 
 	mouseIn                   bool
 	imgWidth, imgHeight       int
@@ -98,6 +101,7 @@ func New(args ...any) (*View, error) {
 		return v, fmt.Errorf("cannot parse color: %w", err)
 	}
 	v.background = createSolidBrush(win.RGB(col.R, col.G, col.B))
+	v.bgColor = [4]float32{float32(col.R) / 255, float32(col.G) / 255, float32(col.B) / 255, 1}
 
 	var wc win.WNDCLASSEX
 	wc.CbSize = uint32(unsafe.Sizeof(wc))
@@ -176,8 +180,10 @@ func (v *View) Display(ctx context.Context, img image.Image, args ...any) error 
 		}
 	}
 
-	if err := v.paint(img); err != nil {
-		return err
+	if shown, _ := v.paintFrame(img, false); !shown {
+		if err := v.paint(img); err != nil {
+			return err
+		}
 	}
 
 	var msg win.MSG
@@ -194,6 +200,15 @@ func (v *View) Display(ctx context.Context, img image.Image, args ...any) error 
 
 // Present displays image and waits until it is on screen at a vertical blank, or ctx is done.
 func (v *View) Present(ctx context.Context, img image.Image) error {
+	if shown, waited := v.paintFrame(img, ctx.Err() == nil); shown {
+		if !waited && ctx.Err() == nil {
+			_, _, _ = _dwmFlush.Call()
+		}
+		v.pump()
+
+		return nil
+	}
+
 	if err := v.paint(img); err != nil {
 		return err
 	}
@@ -202,12 +217,47 @@ func (v *View) Present(ctx context.Context, img image.Image) error {
 		_, _, _ = _dwmFlush.Call()
 	}
 
+	v.pump()
+
+	return nil
+}
+
+func (v *View) pump() {
 	var msg win.MSG
 	for v.hwnd != 0 && win.PeekMessage(&msg, v.hwnd, 0, 0, win.PM_REMOVE) {
 		win.DispatchMessage(&msg)
 	}
+}
 
-	return nil
+// paintFrame shows a frame through Direct3D when the device can take it, else releases the swap chain for GDI; it reports whether it showed one and waited for a vblank.
+func (v *View) paintFrame(img image.Image, sync bool) (bool, bool) {
+	if f, ok := img.(*Frame); ok && v.d3d.usable(f) {
+		if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
+			v.video.luma = make([]byte, f.Rect.Dx())
+		}
+
+		w, h := v.clientSize()
+		waited, err := v.d3d.show(v.hwnd, w, h, f, v.bgColor, v.video.luma, true, sync)
+		if err == nil {
+			v.d3dFrame = f
+
+			return true, waited
+		}
+
+		v.d3d.fail()
+	}
+
+	v.d3d.stop()
+	v.d3dFrame = nil
+
+	return false, false
+}
+
+func (v *View) clientSize() (int, int) {
+	var rect win.RECT
+	win.GetClientRect(v.hwnd, &rect)
+
+	return int(rect.Right - rect.Left), int(rect.Bottom - rect.Top)
 }
 
 // PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
@@ -357,6 +407,7 @@ func (v *View) Close() error {
 		return nil
 	}
 
+	v.d3d.free()
 	v.freeBackBuffer()
 	if v.srcDC != 0 {
 		win.DeleteDC(v.srcDC)
@@ -607,6 +658,20 @@ func (v *View) wndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintpt
 	case win.WM_PAINT:
 		var ps win.PAINTSTRUCT
 		hdc := win.BeginPaint(v.hwnd, &ps)
+
+		if v.d3d.active() && v.d3dFrame != nil {
+			win.EndPaint(v.hwnd, &ps)
+
+			w, h := v.clientSize()
+			if _, err := v.d3d.show(v.hwnd, w, h, v.d3dFrame, v.bgColor, v.video.luma, false, false); err != nil {
+				f := v.d3dFrame
+				v.d3d.fail()
+				v.d3dFrame = nil
+				_ = v.paint(f)
+			}
+
+			return 0
+		}
 
 		var rect win.RECT
 		win.GetClientRect(v.hwnd, &rect)

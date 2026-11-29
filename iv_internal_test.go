@@ -391,3 +391,47 @@ func TestBarRects(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyNV12(t *testing.T) {
+	full := image.NewYCbCr(image.Rect(0, 0, 21, 15), image.YCbCrSubsampleRatio420)
+	for i := range full.Y {
+		full.Y[i] = byte(i*7 + 3)
+	}
+	for i := range full.Cb {
+		full.Cb[i], full.Cr[i] = byte(i*13+1), byte(255-i*29)
+	}
+	osd := image.NewAlpha(image.Rect(4, 3, 9, 6))
+	for i := range osd.Pix {
+		osd.Pix[i] = byte(40 + i*9)
+	}
+
+	for _, r := range []image.Rectangle{full.Rect, image.Rect(2, 2, 20, 14), image.Rect(2, 4, 17, 13), image.Rect(4, 2, 18, 15)} {
+		for _, o := range []*image.Alpha{nil, osd} {
+			src := full.SubImage(r).(*image.YCbCr)
+			w, h := (r.Dx()+1)&^1, (r.Dy()+1)&^1
+			pitch := w + 6
+			uv := pitch*h + 10
+			dst := make([]byte, uv+pitch*h/2)
+
+			copyNV12(dst, pitch, uv, w, h, src, o, make([]byte, r.Dx()))
+
+			for py := range h {
+				for px := range w {
+					x, y := r.Min.X+min(px, r.Dx()-1), r.Min.Y+min(py, r.Dy()-1)
+					c := src.YCbCrAt(x, y)
+					yy := c.Y
+					if o != nil {
+						yy += byte((int(255-yy)*int(o.AlphaAt(x, y).A) + 127) / 255)
+					}
+					if got := dst[py*pitch+px]; got != yy {
+						t.Fatalf("%v: Y at %d,%d = %d, want %d", r, px, py, got, yy)
+					}
+					ci := uv + (py/2)*pitch + px/2*2
+					if dst[ci] != c.Cb || dst[ci+1] != c.Cr {
+						t.Fatalf("%v: CbCr at %d,%d = %d %d, want %d %d", r, px, py, dst[ci], dst[ci+1], c.Cb, c.Cr)
+					}
+				}
+			}
+		}
+	}
+}
