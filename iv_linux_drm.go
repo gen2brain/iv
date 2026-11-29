@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -238,6 +239,26 @@ func (v *viewDRM) Present(ctx context.Context, img image.Image) error {
 // PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
 func (v *viewDRM) PresentFrame(ctx context.Context, f *Frame) error {
 	return v.Present(ctx, f)
+}
+
+// FramePath names how the last frame was shown, empty when the last image shown was not a frame; heads that differ are listed in turn.
+func (v *viewDRM) FramePath() string {
+	if _, ok := v.last.(*Frame); !ok {
+		return ""
+	}
+
+	var paths []string
+	for _, ms := range v.msets {
+		p := "CPU"
+		if ms.plane != nil && ms.plane.on {
+			p = "DRM plane"
+		}
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+
+	return strings.Join(paths, ", ")
 }
 
 func (v *viewDRM) show(img image.Image) {

@@ -561,6 +561,15 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 	return v.Present(ctx, f)
 }
 
+// FramePath names how the last frame was shown, empty when the last image shown was not a frame.
+func (v *View) FramePath() string {
+	if v.scaling == nsImageScaleFit {
+		return "NSImageView"
+	}
+
+	return ""
+}
+
 func (v *View) setImage(img image.Image) {
 	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
 	defer pool.Send(selDrain)

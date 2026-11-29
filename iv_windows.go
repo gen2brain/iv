@@ -265,6 +265,18 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 	return v.Present(ctx, f)
 }
 
+// FramePath names how the last frame was shown, empty when the last image shown was not a frame.
+func (v *View) FramePath() string {
+	switch {
+	case v.d3d.active() && v.d3dFrame != nil:
+		return "Direct3D 11"
+	case v.dispWidth > 0:
+		return "GDI"
+	}
+
+	return ""
+}
+
 func (v *View) paint(img image.Image) error {
 	v.dispWidth, v.dispHeight = 0, 0
 	if f, ok := img.(*Frame); ok {

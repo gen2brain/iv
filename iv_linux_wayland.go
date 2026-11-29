@@ -315,6 +315,18 @@ func (v *viewWayland) PresentFrame(ctx context.Context, f *Frame) error {
 	return v.Present(ctx, f)
 }
 
+// FramePath names how the last frame was shown, empty when the last image shown was not a frame.
+func (v *viewWayland) FramePath() string {
+	if _, ok := v.image.(*Frame); !ok {
+		return ""
+	}
+	if v.vShown {
+		return "wp_viewporter"
+	}
+
+	return "CPU"
+}
+
 func (v *viewWayland) show(ctx context.Context, img image.Image, done func() bool) error {
 	b := img.Bounds()
 	v.imgWidth = b.Dx()

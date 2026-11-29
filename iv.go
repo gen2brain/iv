@@ -40,6 +40,7 @@ type Viewer interface {
 	Display(ctx context.Context, img image.Image, args ...any) error
 	Present(ctx context.Context, img image.Image) error
 	PresentFrame(ctx context.Context, f *Frame) error
+	FramePath() string
 	ToggleFullscreen() error
 	Fullscreen() bool
 	Maximize() error

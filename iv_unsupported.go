@@ -30,6 +30,10 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 	return nil
 }
 
+func (v *View) FramePath() string {
+	return ""
+}
+
 func (v *View) ToggleFullscreen() error {
 	return nil
 }

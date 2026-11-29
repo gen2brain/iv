@@ -59,6 +59,11 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 	return v.viewer.PresentFrame(ctx, f)
 }
 
+// FramePath names how the last frame was shown, empty when the last image shown was not a frame.
+func (v *View) FramePath() string {
+	return v.viewer.FramePath()
+}
+
 // ToggleFullscreen toggles window fullscreen.
 func (v *View) ToggleFullscreen() error {
 	return v.viewer.ToggleFullscreen()

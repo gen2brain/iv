@@ -295,6 +295,22 @@ func (v *viewX11) PresentFrame(ctx context.Context, f *Frame) error {
 	return v.Present(ctx, f)
 }
 
+// FramePath names how the last frame was shown, empty when the last image shown was not a frame.
+func (v *viewX11) FramePath() string {
+	if _, ok := v.last.(*Frame); !ok {
+		return ""
+	}
+
+	switch v.path {
+	case pathXv:
+		return "XVideo"
+	case pathRender:
+		return "XRender"
+	}
+
+	return "CPU"
+}
+
 func (v *viewX11) run(ctx context.Context, img image.Image, done func() bool, wake <-chan time.Time) error {
 	if v.running {
 		return nil
