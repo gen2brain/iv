@@ -253,6 +253,8 @@ func (v *View) screenNumber() uint32 {
 type View struct {
 	video   video
 	scaling int
+	av      avVideo
+	bg      [3]float64
 
 	app       objc.ID
 	window    objc.ID
@@ -358,8 +360,8 @@ func New(args ...any) (*View, error) {
 	if err != nil {
 		return v, fmt.Errorf("cannot parse color: %w", err)
 	}
-	bg := objc.ID(objc.GetClass("NSColor")).Send(selColorSRGB,
-		float64(col.R)/255, float64(col.G)/255, float64(col.B)/255, 1.0)
+	v.bg = [3]float64{float64(col.R) / 255, float64(col.G) / 255, float64(col.B) / 255}
+	bg := objc.ID(objc.GetClass("NSColor")).Send(selColorSRGB, v.bg[0], v.bg[1], v.bg[2], 1.0)
 	v.window.Send(selSetBackgroundColor, bg)
 
 	v.imageView = objc.ID(objc.GetClass("NSImageView")).Send(selAlloc).Send(selInit)
@@ -563,6 +565,9 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 
 // FramePath names how the last frame was shown, empty when the last image shown was not a frame.
 func (v *View) FramePath() string {
+	if v.av.on {
+		return "AVSampleBufferDisplayLayer"
+	}
 	if v.scaling == nsImageScaleFit {
 		return "NSImageView"
 	}
@@ -573,6 +578,22 @@ func (v *View) FramePath() string {
 func (v *View) setImage(img image.Image) {
 	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
 	defer pool.Send(selDrain)
+
+	if f, ok := img.(*Frame); ok && v.av.usable(f) && v.av.open(v.imageView, v.bg) {
+		if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
+			v.video.luma = make([]byte, f.Rect.Dx())
+		}
+		err := v.av.show(f, v.video.luma)
+		if err != nil {
+			err = v.av.show(f, v.video.luma)
+		}
+		if err == nil {
+			v.imageView.Send(selSetImage, objc.ID(0))
+			return
+		}
+		v.av.fail()
+	}
+	v.av.hide()
 
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -749,6 +770,7 @@ func (v *View) Close() error {
 
 	v.closed = true
 	v.stopDisplayLink()
+	v.av.free()
 
 	v.window.Send(selOrderOut, objc.ID(0))
 	v.window.Send(selClose)
