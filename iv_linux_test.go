@@ -3,6 +3,7 @@
 package iv
 
 import (
+	"bytes"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -16,7 +17,6 @@ import (
 	"github.com/gen2brain/wl"
 	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgb/xv"
-	"github.com/pbnjay/pixfont"
 )
 
 func TestElideTitle(t *testing.T) {
@@ -26,11 +26,12 @@ func TestElideTitle(t *testing.T) {
 	}
 
 	long := "/home/user/pictures/some-very-long-filename.jpg"
-	for _, mw := range []int{400, 200, 120} {
+	full := measureTitle(long)
+	for _, mw := range []int{full - 1, full / 2, full / 3} {
 		got := elideTitle(long, mw)
 
-		if pixfont.MeasureString(got) > mw {
-			t.Errorf("maxWidth=%d: %q measures %d > max", mw, got, pixfont.MeasureString(got))
+		if measureTitle(got) > mw {
+			t.Errorf("maxWidth=%d: %q measures %d > max", mw, got, measureTitle(got))
 		}
 		if !strings.Contains(got, "...") {
 			t.Errorf("maxWidth=%d: %q missing ellipsis", mw, got)
@@ -350,5 +351,57 @@ func TestLatin1(t *testing.T) {
 	}
 	if got := latin1("Čačak"); got != nil {
 		t.Errorf("latin1 of non-Latin-1 = %q, want nil", got)
+	}
+}
+
+func TestDrawText(t *testing.T) {
+	ink := func(useXBGR bool, s string) ([]byte, int) {
+		c := &wlCanvas{data: make([]byte, 80*24*4), stride: 80 * 4, w: 80, h: 24, useXBGR: useXBGR}
+		drawText(c, 2, 2, s, color.RGBA{255, 0, 0, 255})
+
+		n := 0
+		for i := 0; i < len(c.data); i += 4 {
+			if c.data[i]|c.data[i+1]|c.data[i+2] != 0 {
+				n++
+			}
+		}
+
+		return c.data, n
+	}
+
+	missing, _ := ink(true, "\U0010FFFD")
+	for _, s := range []string{"Ђ", "ж", "č", "Ž", "đ"} {
+		data, n := ink(true, s)
+		if n < 10 {
+			t.Errorf("%q: %d pixels of ink", s, n)
+		}
+		if bytes.Equal(data, missing) {
+			t.Errorf("%q draws the missing-glyph box", s)
+		}
+	}
+
+	for _, useXBGR := range []bool{true, false} {
+		data, _ := ink(useXBGR, "H")
+		red, partial := 0, 0
+		if !useXBGR {
+			red = 2
+		}
+
+		for i := 0; i < len(data); i += 4 {
+			if data[i+red] == 255 && data[i+(2-red)] != 0 || data[i+1] != 0 {
+				t.Fatalf("useXBGR=%v: wrong channel at %d: %v", useXBGR, i/4, data[i:i+4])
+			}
+			if v := data[i+red]; v > 0 && v < 255 {
+				partial++
+			}
+		}
+
+		if partial == 0 {
+			t.Errorf("useXBGR=%v: no anti-aliased pixels", useXBGR)
+		}
+	}
+
+	if h := titleTextHeight(); h < 12 || h > 18 {
+		t.Errorf("title text height %d", h)
 	}
 }

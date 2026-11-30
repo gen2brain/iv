@@ -5,8 +5,6 @@ package iv
 import (
 	"image"
 	"image/color"
-
-	"github.com/pbnjay/pixfont"
 )
 
 const (
@@ -68,12 +66,12 @@ func (v *viewWayland) drawWindowBar(data []byte, w int) {
 
 	if v.title != "" {
 		title := elideTitle(v.title, btnStart-left-titleMargin)
-		tw := pixfont.MeasureString(title)
+		tw := measureTitle(title)
 		tx := (btnStart - tw) / 2
 		if tx < left {
 			tx = left
 		}
-		pixfont.DrawString(c, tx, (titleBarHeight-titleFontHeight)/2, title, v.textColor)
+		drawText(c, tx, (titleBarHeight-titleTextHeight())/2, title, v.textColor)
 	}
 
 	for i := 0; i < 3; i++ {

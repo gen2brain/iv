@@ -11,20 +11,39 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/gen2brain/gav1d/avif"
 	"github.com/gen2brain/h265/heic"
 	"github.com/gen2brain/jpegn"
 	"github.com/gen2brain/jxl"
 	"github.com/gen2brain/vpx/webp"
-	"github.com/pbnjay/pixfont"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 )
 
 const (
-	overlayMargin = 6
-	overlayPad    = 4
-	overlayLineH  = 10
+	overlayMargin   = 6
+	overlayPad      = 4
+	overlayFontSize = 13
 )
+
+var overlayFace = sync.OnceValue(func() font.Face {
+	f, err := opentype.Parse(goregular.TTF)
+	if err != nil {
+		return basicfont.Face7x13
+	}
+
+	face, err := opentype.NewFace(f, &opentype.FaceOptions{Size: overlayFontSize, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return basicfont.Face7x13
+	}
+
+	return face
+})
 
 // toggleInfo flips the metadata overlay and rebuilds the current frame.
 func (v *view) toggleInfo() {
@@ -63,15 +82,19 @@ func (v *view) overlayed(img *image.RGBA) *image.RGBA {
 	oy := (h - ib.Dy()) / 2
 	draw.Draw(out, image.Rect(ox, oy, ox+ib.Dx(), oy+ib.Dy()), img, ib.Min, draw.Src)
 
+	face := overlayFace()
+	m := face.Metrics()
+	lineH := m.Height.Ceil()
+
 	width := 0
 	for _, s := range lines {
-		if lw := pixfont.MeasureString(s); lw > width {
+		if lw := font.MeasureString(face, s).Ceil(); lw > width {
 			width = lw
 		}
 	}
 
 	boxW := width + 2*overlayPad
-	boxH := len(lines)*overlayLineH + 2*overlayPad
+	boxH := len(lines)*lineH + 2*overlayPad
 
 	x0 := overlayMargin
 	y0 := h - overlayMargin - boxH
@@ -85,9 +108,10 @@ func (v *view) overlayed(img *image.RGBA) *image.RGBA {
 		}
 	}
 
-	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+	d := font.Drawer{Dst: out, Src: image.White, Face: face}
 	for i, s := range lines {
-		pixfont.DrawString(out, x0+overlayPad, y0+overlayPad+i*overlayLineH, s, white)
+		d.Dot = fixed.P(x0+overlayPad, y0+overlayPad+i*lineH+m.Ascent.Ceil())
+		d.DrawString(s)
 	}
 
 	return out

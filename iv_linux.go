@@ -9,8 +9,13 @@ import (
 	"image/color"
 	"os"
 	"strings"
+	"sync"
 
-	"github.com/pbnjay/pixfont"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 )
 
 // View type.
@@ -210,10 +215,100 @@ func (v *View) Raise() error {
 	return v.viewer.Raise()
 }
 
-const titleMargin = 10
+const (
+	titleMargin   = 10
+	titleFontSize = 13
+)
 
-// titleFontHeight is the height of the 8x8 pixfont used for the drawn title.
-const titleFontHeight = 8
+var (
+	titleFaceOnce sync.Once
+	titleFaceMu   sync.Mutex
+	titleFace     font.Face
+)
+
+func titleFont() font.Face {
+	titleFaceOnce.Do(func() {
+		titleFace = basicfont.Face7x13
+
+		f, err := opentype.Parse(goregular.TTF)
+		if err != nil {
+			return
+		}
+
+		face, err := opentype.NewFace(f, &opentype.FaceOptions{Size: titleFontSize, DPI: 72, Hinting: font.HintingFull})
+		if err == nil {
+			titleFace = face
+		}
+	})
+
+	return titleFace
+}
+
+func measureTitle(s string) int {
+	titleFaceMu.Lock()
+	defer titleFaceMu.Unlock()
+
+	return font.MeasureString(titleFont(), s).Ceil()
+}
+
+func titleTextHeight() int {
+	titleFaceMu.Lock()
+	defer titleFaceMu.Unlock()
+
+	m := titleFont().Metrics()
+
+	return (m.Ascent + m.Descent).Ceil()
+}
+
+func drawText(c *wlCanvas, x, y int, s string, clr color.Color) {
+	titleFaceMu.Lock()
+	defer titleFaceMu.Unlock()
+
+	face := titleFont()
+	r, g, b, _ := clr.RGBA()
+	src := [3]int{int(r >> 8), int(g >> 8), int(b >> 8)}
+	if !c.useXBGR {
+		src[0], src[2] = src[2], src[0]
+	}
+
+	dot := fixed.P(x, y+face.Metrics().Ascent.Ceil())
+	prev := rune(-1)
+
+	for _, ch := range s {
+		if prev >= 0 {
+			dot.X += face.Kern(prev, ch)
+		}
+
+		dr, mask, mp, advance, ok := face.Glyph(dot, ch)
+		if ok {
+			blendGlyph(c, dr, mask, mp, src)
+		}
+
+		dot.X += advance
+		prev = ch
+	}
+}
+
+func blendGlyph(c *wlCanvas, dr image.Rectangle, mask image.Image, mp image.Point, src [3]int) {
+	clip := dr.Intersect(image.Rect(0, 0, c.w, c.h))
+
+	for y := clip.Min.Y; y < clip.Max.Y; y++ {
+		row := y * c.stride
+		for x := clip.Min.X; x < clip.Max.X; x++ {
+			_, _, _, ma := mask.At(mp.X+x-dr.Min.X, mp.Y+y-dr.Min.Y).RGBA()
+			a := int(ma >> 8)
+			if a == 0 {
+				continue
+			}
+
+			o := row + x*4
+			for i, v := range src {
+				d := int(c.data[o+i])
+				c.data[o+i] = uint8(d + (v-d)*a/255)
+			}
+		}
+	}
+}
 
 // drawTitleOverlay draws title onto c with a dimmed background box so it stays legible over any image.
 func drawTitleOverlay(c *wlCanvas, title string, textColor color.Color) {
@@ -223,10 +318,10 @@ func drawTitleOverlay(c *wlCanvas, title string, textColor color.Color) {
 	}
 
 	const pad = 3
-	tw := pixfont.MeasureString(elided)
+	tw := measureTitle(elided)
 
-	dimRect(c, titleMargin-pad, titleMargin-pad, titleMargin+tw+pad, titleMargin+titleFontHeight+pad)
-	pixfont.DrawString(c, titleMargin, titleMargin, elided, textColor)
+	dimRect(c, titleMargin-pad, titleMargin-pad, titleMargin+tw+pad, titleMargin+titleTextHeight()+pad)
+	drawText(c, titleMargin, titleMargin, elided, textColor)
 }
 
 // dimRect darkens the color channels of the rectangle on the canvas buffer, leaving alpha.
@@ -259,12 +354,12 @@ func elideTitle(title string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
-	if pixfont.MeasureString(title) <= maxWidth {
+	if measureTitle(title) <= maxWidth {
 		return title
 	}
 
 	const ellipsis = "..."
-	ellipsisWidth := pixfont.MeasureString(ellipsis)
+	ellipsisWidth := measureTitle(ellipsis)
 	if maxWidth <= ellipsisWidth {
 		return ""
 	}
@@ -277,14 +372,14 @@ func elideTitle(title string, maxWidth int) string {
 	fromLeft := true
 	for lo < hi {
 		if fromLeft {
-			w := pixfont.MeasureString(string(r[lo]))
+			w := measureTitle(string(r[lo]))
 			if lw+w+rw > budget {
 				break
 			}
 			lw += w
 			lo++
 		} else {
-			w := pixfont.MeasureString(string(r[hi-1]))
+			w := measureTitle(string(r[hi-1]))
 			if lw+rw+w > budget {
 				break
 			}
