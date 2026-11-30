@@ -1,6 +1,6 @@
 module github.com/gen2brain/iv/cmd/iv
 
-go 1.26.4
+go 1.26.0
 
 require (
 	github.com/adrg/xdg v0.5.3
@@ -12,7 +12,7 @@ require (
 	github.com/gen2brain/folio v0.3.1
 	github.com/gen2brain/gav1d v0.2.10
 	github.com/gen2brain/h265 v0.2.7
-	github.com/gen2brain/iv v0.6.1-0.20261130103521-1d4c9e015a02
+	github.com/gen2brain/iv v0.6.2-0.20261130132715-cc3abd2f074f
 	github.com/gen2brain/jpegn v0.7.2
 	github.com/gen2brain/jxl v0.2.2
 	github.com/gen2brain/pngn v0.1.3

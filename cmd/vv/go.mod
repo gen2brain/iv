@@ -12,7 +12,7 @@ require (
 	github.com/gen2brain/gav1d v0.4.0
 	github.com/gen2brain/h264 v0.1.2
 	github.com/gen2brain/h265 v0.3.0
-	github.com/gen2brain/iv v0.6.1
+	github.com/gen2brain/iv v0.6.2-0.20261130132715-cc3abd2f074f
 	github.com/gen2brain/mp3 v0.1.2
 	github.com/gen2brain/mpeg v0.7.0
 	github.com/gen2brain/mpeg4 v0.2.1
