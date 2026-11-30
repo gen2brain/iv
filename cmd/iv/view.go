@@ -12,7 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
+	"runtime/debug"
 	"sync"
 	"text/template"
 	"time"
@@ -467,12 +467,14 @@ func (v *view) decodeLocked(a info) (*decoded, error) {
 
 func (v *view) decodeCurrent() error {
 	v.frames = nil
+	v.origs = nil
+	v.delays = nil
 
 	v.rotation = 0
 	v.flipH = false
 	v.flipV = false
 
-	runtime.GC()
+	debug.FreeOSMemory()
 
 	a := v.args[v.idx]
 
@@ -490,9 +492,6 @@ func (v *view) decodeCurrent() error {
 	v.mu.Unlock()
 
 	if d == nil {
-		v.origs = nil
-		v.delays = nil
-
 		var err error
 		d, err = v.decodeLocked(a)
 		if err != nil {
