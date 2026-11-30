@@ -174,7 +174,7 @@ func colorKey(f *Frame) [2]uint32 {
 
 // mode picks how f reaches the compositor: NV12 shm, NV12 dmabuf, or neither.
 func (y *wlYUV) mode(f *Frame) int {
-	if !y.hasCRM || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 || !y.matrices[colorKey(f)] {
+	if !y.hasCRM || f.rgbCoded() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 || !y.matrices[colorKey(f)] {
 		return yuvNone
 	}
 

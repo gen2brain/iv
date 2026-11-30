@@ -1,4 +1,15 @@
-// Package iv.
+// Package iv shows images and video frames in native windows, without cgo.
+//
+// The window is X11, Wayland or the DRM console on Linux, picked from the session
+// (IV_DRIVER=x11, wayland or drm overrides it), X11 on the BSDs, Win32 on Windows and
+// Cocoa on macOS; the x11 build tag selects X11 on Windows and macOS.
+//
+// [View.Display] shows an image fitted to the window, [View.Present] shows it at the next
+// vertical blank, and [View.PresentFrame] shows a YCbCr [Frame] (BT.601, BT.709, BT.2020,
+// GBR or YCgCo, limited or full range), converted and scaled in hardware where the platform
+// can; [View.FramePath] names the path taken.
+//
+// Call [New] and the display methods from the main goroutine, after runtime.LockOSThread.
 package iv
 
 import (
@@ -68,11 +79,17 @@ type Viewer interface {
 	SetClosedHandler(handler ClosedHandler)
 }
 
+// Matrix values for RGB-coded samples: G, B and R in the Y, Cb and Cr planes, or YCgCo.
+const (
+	MatrixGBR   = ycbcr.GBR
+	MatrixYCgCo = ycbcr.YCgCo
+)
+
 // Frame is a YCbCr video frame and how to show it; it must stay unchanged until the next frame or image.
 type Frame struct {
 	*image.YCbCr
 
-	// Matrix is 601, 709 or 2020.
+	// Matrix is 601, 709, 2020, MatrixGBR or MatrixYCgCo.
 	Matrix int
 	// FullRange is set for full range samples.
 	FullRange bool
@@ -80,6 +97,10 @@ type Frame struct {
 	Width, Height int
 	// OSD brightens luma under its alpha, in picture coordinates.
 	OSD *image.Alpha
+}
+
+func (f *Frame) rgbCoded() bool {
+	return f.Matrix == MatrixGBR || f.Matrix == MatrixYCgCo
 }
 
 func (f *Frame) displaySize() (int, int) {
@@ -263,7 +284,7 @@ func blitYCbCr(dst []byte, w int, r image.Rectangle, src *image.YCbCr, m *ycbcr.
 		row := dst[do : do+n*4]
 		yi := src.YOffset(x0, sy)
 		ys := src.Y[yi : yi+n]
-		if osd != nil {
+		if osd != nil && !m.GBR() {
 			ys = brighten(luma[:n], ys, osd, x0, sy)
 		}
 
@@ -287,6 +308,32 @@ func blitYCbCr(dst []byte, w int, r image.Rectangle, src *image.YCbCr, m *ycbcr.
 			for i := 0; i < n; i++ {
 				ci := src.COffset(x0+i, sy)
 				m.Row(row[4*i:4*i+4], ys[i:i+1], src.Cb[ci:ci+1], src.Cr[ci:ci+1], bgra)
+			}
+		}
+
+		if osd != nil && m.GBR() {
+			lift(row, osd, x0, sy)
+		}
+	}
+}
+
+// lift raises the RGB pixels of row, from x0 on line sy, towards white under osd.
+func lift(row []byte, osd *image.Alpha, x0, sy int) {
+	if sy < osd.Rect.Min.Y || sy >= osd.Rect.Max.Y {
+		return
+	}
+
+	lo, hi := max(osd.Rect.Min.X, x0), min(osd.Rect.Max.X, x0+len(row)/4)
+	if lo >= hi {
+		return
+	}
+
+	a := osd.Pix[osd.PixOffset(lo, sy):][:hi-lo]
+	for i, k := range a {
+		if k != 0 {
+			p := row[(lo-x0+i)*4:][:3]
+			for c := range p {
+				p[c] += byte((int(255-p[c])*int(k) + 127) / 255)
 			}
 		}
 	}

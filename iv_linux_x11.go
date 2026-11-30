@@ -1125,7 +1125,7 @@ func (v *viewX11) xvFrame(img image.Image) (*Frame, bool) {
 		return f, false
 	}
 
-	if f.Matrix == 2020 {
+	if f.Matrix == 2020 || f.rgbCoded() {
 		return f, false
 	}
 

@@ -272,7 +272,7 @@ func (d *d3dVideo) active() bool {
 
 // usable reports whether f can go through the video processor: 4:2:0 at an even origin, in a matrix it offers.
 func (d *d3dVideo) usable(f *Frame) bool {
-	if f.YCbCr == nil || f.Rect.Empty() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 {
+	if f.YCbCr == nil || f.rgbCoded() || f.Rect.Empty() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 {
 		return false
 	}
 	if !d.open() {

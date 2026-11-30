@@ -244,7 +244,7 @@ func TestFrameNative(t *testing.T) {
 		image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420,
 		image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411,
 	} {
-		for _, mat := range []int{601, 709, 2020} {
+		for _, mat := range []int{601, 709, 2020, MatrixGBR, MatrixYCgCo} {
 			for _, full := range []bool{false, true} {
 				for _, o := range []*image.Alpha{nil, osd} {
 					src := testFrame(ratio)
@@ -264,11 +264,20 @@ func TestFrameNative(t *testing.T) {
 						for x := b.Min.X; x < b.Max.X; x++ {
 							c := src.YCbCrAt(x, y)
 							yy := c.Y
+							a := 0
 							if o != nil {
-								yy += byte((int(255-yy)*int(o.AlphaAt(x, y).A) + 127) / 255)
+								a = int(o.AlphaAt(x, y).A)
+							}
+							if mat != MatrixGBR {
+								yy += byte((int(255-yy)*a + 127) / 255)
 							}
 							want := make([]byte, 4)
 							m.Row(want, []byte{yy}, []byte{c.Cb}, []byte{c.Cr}, true)
+							if mat == MatrixGBR {
+								for i := range 3 {
+									want[i] += byte((int(255-want[i])*a + 127) / 255)
+								}
+							}
 							off := ((r.Min.Y+y-b.Min.Y)*w + r.Min.X + x - b.Min.X) * 4
 							if got := dst[off : off+4]; string(got) != string(want) {
 								t.Fatalf("%v %d full=%v osd=%v: pixel %d,%d = %v, want %v", ratio, mat, full, o != nil, x, y, got, want)
@@ -525,5 +534,39 @@ func TestCleanTitle(t *testing.T) {
 		if got := cleanTitle(c.in, c.limit); got != c.want {
 			t.Errorf("cleanTitle(%q, %d) = %q, want %q", c.in, c.limit, got, c.want)
 		}
+	}
+}
+
+func TestFrameRGBCoded(t *testing.T) {
+	var vs video
+
+	src := image.NewYCbCr(image.Rect(0, 0, 2, 1), image.YCbCrSubsampleRatio444)
+	src.Y[0], src.Cb[0], src.Cr[0] = 10, 20, 30
+	src.Y[1], src.Cb[1], src.Cr[1] = 100, 128+20, 128-10
+
+	for _, c := range []struct {
+		matrix int
+		want   [2][3]byte
+	}{
+		{MatrixGBR, [2][3]byte{{30, 10, 20}, {118, 100, 148}}},
+		{MatrixYCgCo, [2][3]byte{{20, 0, 216}, {70, 120, 90}}},
+	} {
+		f := &Frame{YCbCr: src, Matrix: c.matrix, FullRange: true}
+		dst := make([]byte, 2*4)
+		blitImage(dst, 2, image.Rect(0, 0, 2, 1), f, false, &vs)
+
+		for i, w := range c.want {
+			if got := [3]byte(dst[i*4 : i*4+3]); got != w {
+				t.Errorf("matrix %d pixel %d: %v, want %v", c.matrix, i, got, w)
+			}
+		}
+
+		if f.rgbCoded() != true {
+			t.Errorf("matrix %d not reported as RGB-coded", c.matrix)
+		}
+	}
+
+	if (&Frame{Matrix: 709}).rgbCoded() {
+		t.Error("709 reported as RGB-coded")
 	}
 }

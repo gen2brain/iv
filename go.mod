@@ -1,6 +1,6 @@
 module github.com/gen2brain/iv
 
-go 1.26.4
+go 1.26.0
 
 require (
 	github.com/NeowayLabs/drm v0.0.0-20190824133025-4939fc0ad345

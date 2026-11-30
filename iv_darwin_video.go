@@ -215,7 +215,7 @@ func (a *avVideo) open(parent uintptr, bg [3]float64) bool {
 }
 
 func (a *avVideo) usable(f *Frame) bool {
-	return f.YCbCr != nil && !f.Rect.Empty() && f.SubsampleRatio == image.YCbCrSubsampleRatio420 && (f.Rect.Min.X|f.Rect.Min.Y)&1 == 0
+	return f.YCbCr != nil && !f.rgbCoded() && !f.Rect.Empty() && f.SubsampleRatio == image.YCbCrSubsampleRatio420 && (f.Rect.Min.X|f.Rect.Min.Y)&1 == 0
 }
 
 // numberDict returns a new CFDictionary mapping each key to a CFNumber.

@@ -1475,7 +1475,7 @@ func cString(b []byte) string {
 // renderPlane shows a 4:2:0 frame on the overlay plane, with the primary plane holding the background and title.
 func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 	p := ms.plane
-	if p == nil || f.YCbCr == nil || r.Empty() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 {
+	if p == nil || f.YCbCr == nil || f.rgbCoded() || r.Empty() || f.SubsampleRatio != image.YCbCrSubsampleRatio420 || (f.Rect.Min.X|f.Rect.Min.Y)&1 != 0 {
 		return false
 	}
 

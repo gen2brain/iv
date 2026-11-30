@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"image/color"
+	"math"
 	"testing"
 )
 
@@ -180,6 +181,73 @@ func BenchmarkDrawEquivalent(b *testing.B) {
 		for r := 0; r < 1080; r++ {
 			for x := 0; x < w; x++ {
 				Std.put(dst[4*x:], y[x], cb[x/2], cr[x/2], true)
+			}
+		}
+	}
+}
+
+func TestRGBCoded(t *testing.T) {
+	cl := func(v int32) byte { return byte(min(max(v, 0), 255)) }
+
+	for _, full := range []bool{false, true} {
+		sy, sc, off := math.Round(65536*255.0/219), math.Round(65536*255.0/224), int32(16)
+		if full {
+			sy, sc, off = 65536, 65536, 0
+		}
+
+		ky, kc := int32(sy), int32(sc)
+		k := 1<<15 - off*ky
+
+		gbr, ycgco := NewMatrix(GBR, full), NewMatrix(YCgCo, full)
+		p := make([]byte, 4)
+
+		for i := range 1 << 24 {
+			y, cb, cr := int32(i>>16), int32(i>>8&255), int32(i&255)
+
+			gbr.put(p, byte(y), byte(cb), byte(cr), false)
+			if want := [3]byte{cl((cr*ky + k) >> 16), cl((y*ky + k) >> 16), cl((cb*ky + k) >> 16)}; [3]byte(p[:3]) != want || p[3] != 0xff {
+				t.Fatalf("GBR full=%v (%d,%d,%d): %v, want %v", full, y, cb, cr, p, want)
+			}
+
+			ycgco.put(p, byte(y), byte(cb), byte(cr), false)
+			yy := y*ky - off*ky
+			cg, co := (cb-128)*kc, (cr-128)*kc
+			tt := yy - cg
+			if want := [3]byte{cl((tt + co + 1<<15) >> 16), cl((yy + cg + 1<<15) >> 16), cl((tt - co + 1<<15) >> 16)}; [3]byte(p[:3]) != want {
+				t.Fatalf("YCgCo full=%v (%d,%d,%d): %v, want %v", full, y, cb, cr, p, want)
+			}
+
+			if full {
+				fy, fg, fo := float64(y), float64(cb-128), float64(cr-128)
+				for c, v := range []float64{fy - fg + fo, fy + fg, fy - fg - fo} {
+					if math.Abs(float64(p[c])-math.Min(math.Max(v, 0), 255)) > 0.5 {
+						t.Fatalf("YCgCo full (%d,%d,%d) channel %d: %d, ideal %.1f", y, cb, cr, c, p[c], v)
+					}
+				}
+			}
+		}
+
+		for _, m := range []Matrix{gbr, ycgco} {
+			n := 37
+			y, cb, cr := make([]byte, n), make([]byte, n), make([]byte, n)
+			for i := range y {
+				y[i], cb[i], cr[i] = byte(i*37), byte(i*91+5), byte(255-i*53)
+			}
+
+			for _, bgra := range []bool{false, true} {
+				got, want := make([]byte, 4*n), make([]byte, 4*n)
+
+				m.Row(got, y, cb, cr, bgra)
+				reference(&m, want, y, cb, cr, false, bgra)
+				if !bytes.Equal(got, want) {
+					t.Errorf("Row kind %d full=%v bgra=%v differs from put", m.kind, full, bgra)
+				}
+
+				m.Row2(got, y, cb[:(n+1)/2], cr[:(n+1)/2], bgra)
+				reference(&m, want, y, cb, cr, true, bgra)
+				if !bytes.Equal(got, want) {
+					t.Errorf("Row2 kind %d full=%v bgra=%v differs from put", m.kind, full, bgra)
+				}
 			}
 		}
 	}
