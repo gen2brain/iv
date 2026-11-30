@@ -4,6 +4,7 @@ package iv
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -17,6 +18,7 @@ import (
 	"github.com/gen2brain/wl"
 	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgb/xv"
+	"golang.org/x/sys/unix"
 )
 
 func TestElideTitle(t *testing.T) {
@@ -403,5 +405,34 @@ func TestDrawText(t *testing.T) {
 
 	if h := titleTextHeight(); h < 12 || h > 18 {
 		t.Errorf("title text height %d", h)
+	}
+}
+
+func TestDRMSignalCloses(t *testing.T) {
+	v := &viewDRM{}
+
+	closed := false
+	v.closedHandler = func() { closed = true }
+
+	v.watchSignals()
+	defer close(v.sigDone)
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = unix.Kill(os.Getpid(), unix.SIGHUP)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := v.run(ctx, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if ctx.Err() != nil {
+		t.Fatal("run did not return on SIGHUP")
+	}
+	if !closed {
+		t.Error("closed handler not called")
 	}
 }

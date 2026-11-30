@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -29,6 +30,9 @@ type viewDRM struct {
 	video video
 
 	dev *os.File
+
+	quit    chan struct{}
+	sigDone chan struct{}
 
 	msets    []mset
 	modesets []*mode.Modeset
@@ -132,6 +136,8 @@ func newDRM(opts Options) (*viewDRM, error) {
 	if err != nil {
 		return v, err
 	}
+
+	v.watchSignals()
 
 	v.planeInit()
 
@@ -275,6 +281,24 @@ func (v *viewDRM) show(img image.Image) {
 	}
 }
 
+func (v *viewDRM) watchSignals() {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, unix.SIGINT, unix.SIGTERM, unix.SIGHUP)
+
+	v.quit = make(chan struct{})
+	v.sigDone = make(chan struct{})
+
+	go func() {
+		select {
+		case <-sigs:
+			signal.Stop(sigs)
+			close(v.quit)
+		case <-v.sigDone:
+			signal.Stop(sigs)
+		}
+	}()
+}
+
 func (v *viewDRM) run(ctx context.Context, done func() bool, tick func(), wake <-chan time.Time) error {
 	for {
 		if done != nil && done() {
@@ -283,6 +307,12 @@ func (v *viewDRM) run(ctx context.Context, done func() bool, tick func(), wake <
 
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-v.quit:
+			if v.closedHandler != nil {
+				v.closedHandler()
+			}
+
 			return nil
 		case <-wake:
 			wake = nil
@@ -664,6 +694,11 @@ func (v *viewDRM) Close() error {
 
 	if v.dev == nil {
 		return e
+	}
+
+	if v.sigDone != nil {
+		close(v.sigDone)
+		v.sigDone = nil
 	}
 
 	for idx, dev := range v.inputs {
