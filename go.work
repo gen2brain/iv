@@ -1,6 +1,7 @@
-go 1.26.4
+go 1.27.4
 
 use (
 	.
 	./cmd/iv
+	./cmd/vv
 )

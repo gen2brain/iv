@@ -23,7 +23,12 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26'
+          go-version-file: go.work
+      - name: Install FFmpeg
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Root module
         shell: bash
         run: |
@@ -37,29 +42,29 @@ jobs:
           go vet ./...
           go test ./...
           go build ./...
+      - name: cmd/vv module
+        shell: bash
+        working-directory: cmd/vv
+        run: |
+          go vet ./...
+          go test ./...
+          go build ./...
 
   cross:
-    name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Cross-compile
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { goos: linux, goarch: arm64 }
-          - { goos: windows, goarch: amd64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
     env:
       CGO_ENABLED: 0
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26'
-      - name: Build root module
-        run: go build ./...
-      - name: Build cmd/iv module
-        working-directory: cmd/iv
-        run: go build ./...
+          go-version-file: go.work
+      - name: Build
+        run: |
+          for t in linux/arm64 windows/amd64 darwin/amd64 darwin/arm64 freebsd/amd64 openbsd/amd64; do
+            echo "$t"
+            for m in . ./cmd/iv ./cmd/vv; do
+              (cd "$m" && GOOS=${t%/*} GOARCH=${t#*/} go build ./...) || exit 1
+            done
+          done

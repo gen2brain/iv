@@ -5,6 +5,7 @@ project_name: iv
 git:
   ignore_tags:
     - 'cmd/iv/*'
+    - 'cmd/vv/*'
 
 before:
   hooks:
@@ -83,6 +84,83 @@ builds:
   - id: iv-openbsd-amd64
     binary: "{{ .ProjectName }}"
     main: ./cmd/iv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - openbsd
+    goarch:
+      - amd64
+
+  - id: vv-linux-amd64
+    binary: vv
+    main: ./cmd/vv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - linux
+    goarch:
+      - amd64
+
+  - id: vv-linux-arm64
+    binary: vv
+    main: ./cmd/vv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - linux
+    goarch:
+      - arm64
+
+  - id: vv-windows-amd64
+    binary: vv
+    main: ./cmd/vv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - windows
+    goarch:
+      - amd64
+
+  - id: vv-darwin-amd64
+    binary: vv
+    main: ./cmd/vv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - darwin
+    goarch:
+      - amd64
+
+  - id: vv-darwin-arm64
+    binary: vv
+    main: ./cmd/vv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - darwin
+    goarch:
+      - arm64
+
+  - id: vv-freebsd-amd64
+    binary: vv
+    main: ./cmd/vv/
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    goos:
+      - freebsd
+    goarch:
+      - amd64
+
+  - id: vv-openbsd-amd64
+    binary: vv
+    main: ./cmd/vv/
     env: *env
     flags: *flags
     ldflags: *ldflags
