@@ -132,12 +132,12 @@ func newDRM(opts Options) (*viewDRM, error) {
 
 	v.connected.Store(true)
 
+	v.watchSignals()
+
 	err = v.msInit()
 	if err != nil {
 		return v, err
 	}
-
-	v.watchSignals()
 
 	v.planeInit()
 
@@ -927,11 +927,11 @@ func (v *viewDRM) fbCreate(dev *mode.Modeset) (frameBuffer, error) {
 	return frameBuf, nil
 }
 
-func (v *viewDRM) fbDestroy(ms mset) error {
+func (v *viewDRM) fbDestroy(ms *mset) error {
 	var e error
 
-	v.waitFlip(&ms)
-	v.hidePlane(&ms)
+	v.waitFlip(ms)
+	v.hidePlane(ms)
 	if ms.plane != nil {
 		for i := range ms.plane.fbs {
 			v.freeYUV(&ms.plane.fbs[i])
@@ -966,8 +966,8 @@ func (v *viewDRM) fbDestroy(ms mset) error {
 func (v *viewDRM) fbCleanup() error {
 	var e error
 
-	for _, mset := range v.msets {
-		if err := v.fbDestroy(mset); err != nil {
+	for i := range v.msets {
+		if err := v.fbDestroy(&v.msets[i]); err != nil {
 			e = errors.Join(e, err)
 		}
 	}
