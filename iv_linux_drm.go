@@ -211,7 +211,7 @@ func (v *viewDRM) Display(ctx context.Context, img image.Image, args ...any) err
 		}
 
 		if title != "" {
-			v.title = title
+			v.title = cleanTitle(title, 0)
 		}
 	}
 
@@ -494,7 +494,7 @@ func (v *viewDRM) Raise() error {
 }
 
 func (v *viewDRM) SetTitle(title string) error {
-	v.title = title
+	v.title = cleanTitle(title, 0)
 
 	// The title is drawn into the framebuffer, so repaint to reflect it immediately.
 	if v.last != nil {

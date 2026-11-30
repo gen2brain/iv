@@ -507,3 +507,23 @@ func TestCopyNV12Half(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanTitle(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		limit int
+		want  string
+	}{
+		{"Čačak – Ђурђевдан.jpg", 0, "Čačak – Ђурђевдан.jpg"},
+		{"bad\xff\xfename", 0, "bad\uFFFDname"},
+		{"a\x00b", 0, "ab"},
+		{"žžž", 3, "ž"},
+		{"žžž", 4, "žž"},
+		{"日本", 5, "日"},
+		{"abc", 10, "abc"},
+	} {
+		if got := cleanTitle(c.in, c.limit); got != c.want {
+			t.Errorf("cleanTitle(%q, %d) = %q, want %q", c.in, c.limit, got, c.want)
+		}
+	}
+}

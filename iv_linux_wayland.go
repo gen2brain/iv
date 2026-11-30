@@ -307,8 +307,8 @@ func (v *viewWayland) Display(ctx context.Context, img image.Image, args ...any)
 			return fmt.Errorf("invalid argument: %v", args[0])
 		}
 		if title != "" {
-			v.title = title
-			v.toplevel.SetTitle(title)
+			v.title = cleanTitle(title, maxTitleWayland)
+			v.toplevel.SetTitle(v.title)
 		}
 	}
 
@@ -1004,9 +1004,11 @@ func (v *viewWayland) Raise() error {
 	return nil
 }
 
+const maxTitleWayland = 4000
+
 func (v *viewWayland) SetTitle(title string) error {
-	v.title = title
-	v.toplevel.SetTitle(title)
+	v.title = cleanTitle(title, maxTitleWayland)
+	v.toplevel.SetTitle(v.title)
 
 	// Client-side titles are drawn into the buffer, so repaint to show the change now.
 	if v.csd && v.configured && v.image != nil {

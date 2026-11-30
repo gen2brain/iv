@@ -575,14 +575,50 @@ func (v *viewX11) Raise() error {
 }
 
 func (v *viewX11) SetTitle(title string) error {
-	data := []byte(title)
-	err := xproto.ChangePropertyChecked(v.xc, xproto.PropModeReplace, v.window,
-		xproto.AtomWmName, xproto.AtomString, 8, uint32(len(data)), data).Check()
+	title = cleanTitle(title, maxTitleX11)
+
+	netName, err := v.atom("_NET_WM_NAME")
 	if err != nil {
 		return err
 	}
 
-	return nil
+	utf8String, err := v.atom("UTF8_STRING")
+	if err != nil {
+		return err
+	}
+
+	err = xproto.ChangePropertyChecked(v.xc, xproto.PropModeReplace, v.window,
+		netName, utf8String, 8, uint32(len(title)), []byte(title)).Check()
+	if err != nil {
+		return err
+	}
+
+	typ, data := xproto.Atom(xproto.AtomString), latin1(title)
+	if data == nil {
+		if typ, err = v.atom("COMPOUND_TEXT"); err != nil {
+			return err
+		}
+
+		data = []byte("\x1b%G" + title + "\x1b%@")
+	}
+
+	return xproto.ChangePropertyChecked(v.xc, xproto.PropModeReplace, v.window,
+		xproto.AtomWmName, typ, 8, uint32(len(data)), data).Check()
+}
+
+const maxTitleX11 = 1 << 16
+
+func latin1(s string) []byte {
+	b := make([]byte, 0, len(s))
+	for _, r := range s {
+		if r > 0xFF {
+			return nil
+		}
+
+		b = append(b, byte(r))
+	}
+
+	return b
 }
 
 const maxIconX11 = 128

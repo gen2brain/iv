@@ -10,7 +10,9 @@ import (
 	"image/draw"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/gen2brain/iv/internal/swizzle"
 	"github.com/gen2brain/iv/internal/ycbcr"
@@ -665,4 +667,18 @@ func parseHexColor(s string) (c color.RGBA, err error) {
 	_, err = fmt.Sscanf(s, "#%02x%02x%02x", &c.R, &c.G, &c.B)
 
 	return
+}
+
+func cleanTitle(title string, limit int) string {
+	title = strings.ReplaceAll(strings.ToValidUTF8(title, "\uFFFD"), "\x00", "")
+	if limit <= 0 || len(title) <= limit {
+		return title
+	}
+
+	n := limit
+	for n > 0 && !utf8.RuneStart(title[n]) {
+		n--
+	}
+
+	return title[:n]
 }

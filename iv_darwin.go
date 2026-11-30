@@ -756,7 +756,11 @@ func newImage(size NSSize) uintptr {
 }
 
 func (v *View) setWindowTitle(title string) {
-	ns := nsString(title)
+	ns := nsString(cleanTitle(title, 0))
+	if ns == 0 {
+		return
+	}
+
 	send(v.window, selSetTitle, ns)
 	send(ns, selRelease)
 }

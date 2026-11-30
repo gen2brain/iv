@@ -349,7 +349,7 @@ func (v *View) SetCursor(c Cursor) error {
 
 // SetTitle sets window title.
 func (v *View) SetTitle(title string) error {
-	ptr, err := windows.UTF16PtrFromString(title)
+	ptr, err := windows.UTF16PtrFromString(cleanTitle(title, 0))
 	if err != nil {
 		return err
 	}

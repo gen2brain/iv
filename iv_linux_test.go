@@ -343,3 +343,12 @@ func TestWaylandYUVMode(t *testing.T) {
 		}
 	}
 }
+
+func TestLatin1(t *testing.T) {
+	if got := latin1("café ü"); string(got) != "caf\xe9 \xfc" {
+		t.Errorf("latin1 = %q", got)
+	}
+	if got := latin1("Čačak"); got != nil {
+		t.Errorf("latin1 of non-Latin-1 = %q, want nil", got)
+	}
+}
