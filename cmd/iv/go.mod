@@ -13,7 +13,7 @@ require (
 	github.com/gen2brain/gav1d v0.2.10
 	github.com/gen2brain/h265 v0.2.7
 	github.com/gen2brain/iv v0.5.1-0.20261127070939-16f97fa0d1e5
-	github.com/gen2brain/jpegn v0.7.1
+	github.com/gen2brain/jpegn v0.7.2
 	github.com/gen2brain/jxl v0.2.2
 	github.com/gen2brain/pngn v0.1.3
 	github.com/gen2brain/vpx v0.2.3

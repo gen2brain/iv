@@ -21,6 +21,7 @@ import (
 	"github.com/anthonynsimon/bild/clone"
 	"github.com/anthonynsimon/bild/transform"
 	"github.com/fsnotify/fsnotify"
+	"github.com/gen2brain/jpegn"
 	"golang.design/x/clipboard"
 
 	"github.com/gen2brain/iv"
@@ -117,7 +118,7 @@ type view struct {
 	infoCache map[string][]string
 	scratch   *image.RGBA
 
-	origs  []*image.RGBA
+	origs  []image.Image
 	frames []*image.RGBA
 	delays []time.Duration
 
@@ -430,7 +431,7 @@ func (v *view) advance(n int) {
 
 // decoded holds the decoded frames of one image, ready for buildFrames.
 type decoded struct {
-	origs  []*image.RGBA
+	origs  []image.Image
 	delays []time.Duration
 	anim   bool
 }
@@ -440,7 +441,7 @@ func decodeInfo(a info) (*decoded, error) {
 	if a.IsAnimation {
 		ret, delay, err := decodeAll(a)
 		if err == nil && len(ret) > 1 {
-			origs := make([]*image.RGBA, 0, len(ret))
+			origs := make([]image.Image, 0, len(ret))
 			for _, r := range ret {
 				origs = append(origs, clone.AsShallowRGBA(r))
 			}
@@ -454,7 +455,7 @@ func decodeInfo(a info) (*decoded, error) {
 		return nil, err
 	}
 
-	return &decoded{origs: []*image.RGBA{img}}, nil
+	return &decoded{origs: []image.Image{img}}, nil
 }
 
 // decodeLocked serializes decode calls so a background preload never runs a decoder concurrently with the main one.
@@ -630,27 +631,42 @@ func (v *view) buildFrames() {
 	v.frames = make([]*image.RGBA, 0, len(v.origs))
 
 	for _, o := range v.origs {
-		img := v.orient(o)
-		img = v.transform(img)
-		img = v.adjust(img)
-		v.frames = append(v.frames, img)
+		v.frames = append(v.frames, v.adjust(v.transform(v.orient(o))))
 	}
 }
 
-func (v *view) orient(img *image.RGBA) *image.RGBA {
-	if v.flipH {
-		img = transform.FlipH(img)
+func (v *view) orient(img image.Image) image.Image {
+	return jpegn.Orient(img, orientation(v.flipH, v.flipV, v.rotation))
+}
+
+func orientation(flipH, flipV bool, rotation int) int {
+	probe := &image.Gray{Pix: []byte{0, 1, 2, 3, 4, 5}, Stride: 3, Rect: image.Rect(0, 0, 3, 2)}
+
+	var got image.Image = probe
+	if flipH {
+		got = jpegn.Orient(got, 2)
+	}
+	if flipV {
+		got = jpegn.Orient(got, 4)
 	}
 
-	if v.flipV {
-		img = transform.FlipV(img)
+	switch rotation {
+	case 90:
+		got = jpegn.Orient(got, 6)
+	case 180:
+		got = jpegn.Orient(got, 3)
+	case 270:
+		got = jpegn.Orient(got, 8)
 	}
 
-	if v.rotation != 0 {
-		img = transform.Rotate(img, float64(v.rotation), &transform.RotationOptions{ResizeBounds: true})
+	g := got.(*image.Gray)
+	for o := 1; o <= 8; o++ {
+		if w := jpegn.Orient(probe, o).(*image.Gray); w.Rect == g.Rect && bytes.Equal(w.Pix, g.Pix) {
+			return o
+		}
 	}
 
-	return img
+	return 1
 }
 
 func (v *view) handleContext() {
@@ -1162,14 +1178,14 @@ func (v *view) rebuild() {
 	v.cancel()
 }
 
-func (v *view) transform(img *image.RGBA) *image.RGBA {
+func (v *view) transform(img image.Image) *image.RGBA {
 	v.srcBounds = img.Bounds()
 
 	if v.zoom == 0 {
-		img = fit(img, v.width, v.height, v.resampleFilter())
-		v.bounds = img.Bounds()
+		out := fit(img, v.width, v.height, v.resampleFilter())
+		v.bounds = out.Bounds()
 
-		return img
+		return out
 	}
 
 	b := img.Bounds()
@@ -1211,7 +1227,9 @@ func (v *view) transform(img *image.RGBA) *image.RGBA {
 		y1 = b.Max.Y
 	}
 
-	region := transform.Crop(img, image.Rect(x0, y0, x1, y1))
+	region := img.(interface {
+		SubImage(image.Rectangle) image.Image
+	}).SubImage(image.Rect(x0, y0, x1, y1))
 
 	return resize(region, cw, ch, v.resampleFilter())
 }

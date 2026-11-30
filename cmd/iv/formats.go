@@ -62,7 +62,7 @@ func init() {
 func decodeImage(format string, r io.Reader) (image.Image, error) {
 	switch format {
 	case "JPEG":
-		return jpegn.Decode(r, &jpegn.Options{AutoRotate: true, ToRGBA: true})
+		return jpegn.Decode(r, &jpegn.Options{AutoRotate: true})
 	case "WEBP":
 		return webp.Decode(r, webp.Options{AutoRotate: true, ToRGBA: true})
 	case "AVIF", "AVIFS":
