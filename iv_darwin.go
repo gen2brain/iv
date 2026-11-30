@@ -4,15 +4,13 @@ package iv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
-
-	"github.com/ebitengine/purego"
-	"github.com/ebitengine/purego/objc"
 )
 
 type NSPoint struct {
@@ -41,7 +39,7 @@ const (
 	nsImageAlignCenter = 0
 	nsImageCacheNever  = 3
 
-	nsEventMaskAny = ^uint(0)
+	nsEventMaskAny = ^uintptr(0)
 
 	nsEventTypeLeftMouseDown  = 1
 	nsEventTypeLeftMouseUp    = 2
@@ -64,157 +62,244 @@ const (
 )
 
 var (
-	selSharedApplication     = objc.RegisterName("sharedApplication")
-	selSetActivationPolicy   = objc.RegisterName("setActivationPolicy:")
-	selActivateIgnoring      = objc.RegisterName("activateIgnoringOtherApps:")
-	selFinishLaunching       = objc.RegisterName("finishLaunching")
-	selAlloc                 = objc.RegisterName("alloc")
-	selInit                  = objc.RegisterName("init")
-	selNew                   = objc.RegisterName("new")
-	selRelease               = objc.RegisterName("release")
-	selDrain                 = objc.RegisterName("drain")
-	selInitWindow            = objc.RegisterName("initWithContentRect:styleMask:backing:defer:")
-	selSetTitle              = objc.RegisterName("setTitle:")
-	selMakeKeyAndOrderFront  = objc.RegisterName("makeKeyAndOrderFront:")
-	selOrderOut              = objc.RegisterName("orderOut:")
-	selCenter                = objc.RegisterName("center")
-	selClose                 = objc.RegisterName("close")
-	selSetReleasedWhenClosed = objc.RegisterName("setReleasedWhenClosed:")
-	selSetBackgroundColor    = objc.RegisterName("setBackgroundColor:")
-	selSetContentView        = objc.RegisterName("setContentView:")
-	selSetDelegate           = objc.RegisterName("setDelegate:")
-	selSetAcceptsMouseMoved  = objc.RegisterName("setAcceptsMouseMovedEvents:")
-	selToggleFullScreen      = objc.RegisterName("toggleFullScreen:")
-	selZoom                  = objc.RegisterName("zoom:")
-	selSet                   = objc.RegisterName("set")
-	selArrowCursor           = objc.RegisterName("arrowCursor")
-	selPointingHandCursor    = objc.RegisterName("pointingHandCursor")
-	selOpenHandCursor        = objc.RegisterName("openHandCursor")
-	selClosedHandCursor      = objc.RegisterName("closedHandCursor")
-	selIBeamCursor           = objc.RegisterName("IBeamCursor")
-	selCrosshairCursor       = objc.RegisterName("crosshairCursor")
-	selBackingScaleFactor    = objc.RegisterName("backingScaleFactor")
-	selFrame                 = objc.RegisterName("frame")
-	selConvertSizeToBacking  = objc.RegisterName("convertSizeToBacking:")
-	selNextEvent             = objc.RegisterName("nextEventMatchingMask:untilDate:inMode:dequeue:")
-	selSendEvent             = objc.RegisterName("sendEvent:")
-	selType                  = objc.RegisterName("type")
-	selKeyCode               = objc.RegisterName("keyCode")
-	selModifierFlags         = objc.RegisterName("modifierFlags")
-	selScrollingDeltaY       = objc.RegisterName("scrollingDeltaY")
-	selLocationInWindow      = objc.RegisterName("locationInWindow")
-	selInitWithUTF8          = objc.RegisterName("initWithUTF8String:")
-	selDateWithInterval      = objc.RegisterName("dateWithTimeIntervalSinceNow:")
-	selColorSRGB             = objc.RegisterName("colorWithSRGBRed:green:blue:alpha:")
-	selSetImageScaling       = objc.RegisterName("setImageScaling:")
-	selSetImageAlignment     = objc.RegisterName("setImageAlignment:")
-	selSetImage              = objc.RegisterName("setImage:")
-	selSetAppIconImage       = objc.RegisterName("setApplicationIconImage:")
-	selSetCacheMode          = objc.RegisterName("setCacheMode:")
-	selInitBitmap            = objc.RegisterName("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:")
-	selBitmapData            = objc.RegisterName("bitmapData")
-	selAddRepresentation     = objc.RegisterName("addRepresentation:")
-	selInitWithSize          = objc.RegisterName("initWithSize:")
-	selMainScreen            = objc.RegisterName("mainScreen")
-	selWindowWillClose       = objc.RegisterName("windowWillClose:")
-	selScreen                = objc.RegisterName("screen")
-	selDeviceDescription     = objc.RegisterName("deviceDescription")
-	selObjectForKey          = objc.RegisterName("objectForKey:")
-	selUnsignedIntValue      = objc.RegisterName("unsignedIntValue")
-	selOtherEvent            = objc.RegisterName("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
-	selPostEvent             = objc.RegisterName("postEvent:atStart:")
-	selWindowDidResize       = objc.RegisterName("windowDidResize:")
+	selSharedApplication     = sel("sharedApplication")
+	selSetActivationPolicy   = sel("setActivationPolicy:")
+	selActivateIgnoring      = sel("activateIgnoringOtherApps:")
+	selFinishLaunching       = sel("finishLaunching")
+	selAlloc                 = sel("alloc")
+	selInit                  = sel("init")
+	selNew                   = sel("new")
+	selRetain                = sel("retain")
+	selRelease               = sel("release")
+	selInitWindow            = sel("initWithContentRect:styleMask:backing:defer:")
+	selSetTitle              = sel("setTitle:")
+	selMakeKeyAndOrderFront  = sel("makeKeyAndOrderFront:")
+	selOrderOut              = sel("orderOut:")
+	selCenter                = sel("center")
+	selClose                 = sel("close")
+	selSetReleasedWhenClosed = sel("setReleasedWhenClosed:")
+	selSetBackgroundColor    = sel("setBackgroundColor:")
+	selSetContentView        = sel("setContentView:")
+	selSetDelegate           = sel("setDelegate:")
+	selSetAcceptsMouseMoved  = sel("setAcceptsMouseMovedEvents:")
+	selToggleFullScreen      = sel("toggleFullScreen:")
+	selZoom                  = sel("zoom:")
+	selSet                   = sel("set")
+	selArrowCursor           = sel("arrowCursor")
+	selPointingHandCursor    = sel("pointingHandCursor")
+	selOpenHandCursor        = sel("openHandCursor")
+	selClosedHandCursor      = sel("closedHandCursor")
+	selIBeamCursor           = sel("IBeamCursor")
+	selCrosshairCursor       = sel("crosshairCursor")
+	selBackingScaleFactor    = sel("backingScaleFactor")
+	selFrame                 = sel("frame")
+	selConvertSizeToBacking  = sel("convertSizeToBacking:")
+	selNextEvent             = sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
+	selSendEvent             = sel("sendEvent:")
+	selType                  = sel("type")
+	selKeyCode               = sel("keyCode")
+	selModifierFlags         = sel("modifierFlags")
+	selScrollingDeltaY       = sel("scrollingDeltaY")
+	selLocationInWindow      = sel("locationInWindow")
+	selInitWithUTF8          = sel("initWithUTF8String:")
+	selDateWithInterval      = sel("dateWithTimeIntervalSinceNow:")
+	selColorSRGB             = sel("colorWithSRGBRed:green:blue:alpha:")
+	selSetImageScaling       = sel("setImageScaling:")
+	selSetImageAlignment     = sel("setImageAlignment:")
+	selSetImage              = sel("setImage:")
+	selSetAppIconImage       = sel("setApplicationIconImage:")
+	selSetCacheMode          = sel("setCacheMode:")
+	selInitBitmap            = sel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:")
+	selBitmapData            = sel("bitmapData")
+	selAddRepresentation     = sel("addRepresentation:")
+	selInitWithSize          = sel("initWithSize:")
+	selMainScreen            = sel("mainScreen")
+	selWindowWillClose       = sel("windowWillClose:")
+	selScreen                = sel("screen")
+	selDeviceDescription     = sel("deviceDescription")
+	selObjectForKey          = sel("objectForKey:")
+	selUnsignedIntValue      = sel("unsignedIntValue")
+	selOtherEvent            = sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+	selPostEvent             = sel("postEvent:atStart:")
+	selWindowDidResize       = sel("windowDidResize:")
 )
 
 var (
-	delegateClass objc.Class
-	delegateOnce  sync.Once
-	registry      = map[objc.ID]*View{}
+	cocoaOnce sync.Once
+	cocoaErr  error
+
+	clsNSObject, clsNSApplication, clsNSWindow, clsNSColor, clsNSImageView, clsNSString uintptr
+	clsNSDate, clsNSEvent, clsNSBitmapImageRep, clsNSImage, clsNSCursor, clsNSScreen    uintptr
+	clsNSView, delegateClass                                                            uintptr
 )
+
+func loadCocoa() error {
+	cocoaOnce.Do(func() {
+		blocked(func() {
+			if dlopen("/System/Library/Frameworks/Cocoa.framework/Cocoa") == 0 {
+				cocoaErr = errors.New("cannot load Cocoa")
+				return
+			}
+
+			for _, c := range []struct {
+				out  *uintptr
+				name string
+			}{
+				{&clsNSObject, "NSObject"},
+				{&clsNSApplication, "NSApplication"},
+				{&clsNSWindow, "NSWindow"},
+				{&clsNSColor, "NSColor"},
+				{&clsNSImageView, "NSImageView"},
+				{&clsNSString, "NSString"},
+				{&clsNSDate, "NSDate"},
+				{&clsNSEvent, "NSEvent"},
+				{&clsNSBitmapImageRep, "NSBitmapImageRep"},
+				{&clsNSImage, "NSImage"},
+				{&clsNSCursor, "NSCursor"},
+				{&clsNSScreen, "NSScreen"},
+				{&clsNSView, "NSView"},
+			} {
+				if *c.out = class(c.name); *c.out == 0 {
+					cocoaErr = fmt.Errorf("cannot find class %s", c.name)
+					return
+				}
+			}
+
+			cocoaErr = registerDelegate()
+		})
+	})
+
+	return cocoaErr
+}
+
+func registerDelegate() error {
+	name, ivar, ivarType, types := cString("ivWindowDelegate"), cString("state"), cString("^v"), cString("v@:@")
+	defer keep(name, ivar, ivarType, types)
+
+	cls := call(fnobjc_allocateClassPair, clsNSObject, uintptr(unsafe.Pointer(&name[0])), 0)
+	if cls == 0 {
+		return errors.New("cannot create window delegate class")
+	}
+
+	if call(fnclass_addIvar, cls, uintptr(unsafe.Pointer(&ivar[0])), unsafe.Sizeof(uintptr(0)), 3, uintptr(unsafe.Pointer(&ivarType[0])))&0xFF == 0 ||
+		call(fnclass_addMethod, cls, selWindowWillClose, fnwillClose, uintptr(unsafe.Pointer(&types[0])))&0xFF == 0 ||
+		call(fnclass_addMethod, cls, selWindowDidResize, fndidResize, uintptr(unsafe.Pointer(&types[0])))&0xFF == 0 {
+		return errors.New("cannot build window delegate class")
+	}
+
+	call(fnobjc_registerClassPair, cls)
+
+	stateIvar = call(fnclass_getInstanceVariable, cls, uintptr(unsafe.Pointer(&ivar[0])))
+	if stateIvar == 0 {
+		return errors.New("cannot find window delegate state")
+	}
+
+	stateOffset = call(fnivar_getOffset, stateIvar)
+	delegateClass = cls
+
+	return nil
+}
 
 var (
 	cvOnce        sync.Once
 	cvErr         error
-	cvCallback    uintptr
-	cvCreate      func(link *uintptr) int32
-	cvSetDisplay  func(link uintptr, display uint32) int32
-	cvSetCallback func(link, callback, ctx uintptr) int32
-	cvStart       func(link uintptr) int32
-	cvStop        func(link uintptr) int32
-	cvRelease     func(link uintptr)
-
-	links    sync.Map
-	linkNext atomic.Uintptr
+	cvCreate      uintptr
+	cvSetDisplay  uintptr
+	cvSetCallback uintptr
+	cvStart       uintptr
+	cvStop        uintptr
+	cvRelease     uintptr
 )
 
 func loadCoreVideo() error {
 	cvOnce.Do(func() {
-		lib, err := purego.Dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", purego.RTLD_GLOBAL|purego.RTLD_LAZY)
-		if err != nil {
-			cvErr = err
-			return
-		}
+		blocked(func() {
+			lib := dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo")
+			if lib == 0 {
+				cvErr = errors.New("cannot load CoreVideo")
+				return
+			}
 
-		purego.RegisterLibFunc(&cvCreate, lib, "CVDisplayLinkCreateWithActiveCGDisplays")
-		purego.RegisterLibFunc(&cvSetDisplay, lib, "CVDisplayLinkSetCurrentCGDisplay")
-		purego.RegisterLibFunc(&cvSetCallback, lib, "CVDisplayLinkSetOutputCallback")
-		purego.RegisterLibFunc(&cvStart, lib, "CVDisplayLinkStart")
-		purego.RegisterLibFunc(&cvStop, lib, "CVDisplayLinkStop")
-		purego.RegisterLibFunc(&cvRelease, lib, "CVDisplayLinkRelease")
-
-		cvCallback = purego.NewCallback(displayLinkFired)
+			for _, f := range []struct {
+				out  *uintptr
+				name string
+			}{
+				{&cvCreate, "CVDisplayLinkCreateWithActiveCGDisplays"},
+				{&cvSetDisplay, "CVDisplayLinkSetCurrentCGDisplay"},
+				{&cvSetCallback, "CVDisplayLinkSetOutputCallback"},
+				{&cvStart, "CVDisplayLinkStart"},
+				{&cvStop, "CVDisplayLinkStop"},
+				{&cvRelease, "CVDisplayLinkRelease"},
+			} {
+				if *f.out = dlsym(lib, f.name); *f.out == 0 {
+					cvErr = fmt.Errorf("cannot find %s", f.name)
+					return
+				}
+			}
+		})
 	})
 
 	return cvErr
 }
 
-// displayLinkFired runs on the CoreVideo thread at every vertical blank.
-func displayLinkFired(_, _, _ uintptr, _ uint64, _, ctx uintptr) int32 {
-	if val, ok := links.Load(ctx); ok {
-		v := val.(*View)
-		v.vsync.Add(1)
-		if v.waiting.Load() {
-			v.wake()
-		}
+func wakeEvent() uintptr {
+	pool := call(fnobjc_autoreleasePoolPush)
+	defer func() { call(fnobjc_autoreleasePoolPop, pool) }()
+
+	c := msg(clsNSEvent, selOtherEvent)
+	c.int(nsEventTypeApplicationDefined)
+	c.point(NSPoint{})
+	c.int(0)
+	c.float(0)
+	c.int(0)
+	c.int(0)
+	c.int(0)
+	c.int(0)
+	c.int(0)
+
+	ev := c.call()
+	if ev == 0 {
+		return 0
 	}
 
-	return 0
+	return send(ev, selRetain)
 }
 
-func (v *View) wake() {
-	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
-	ev := objc.ID(objc.GetClass("NSEvent")).Send(selOtherEvent, uint(nsEventTypeApplicationDefined), NSPoint{}, uint(0), 0.0, 0, objc.ID(0), int16(0), 0, 0)
-	if ev != 0 {
-		v.app.Send(selPostEvent, ev, false)
+func (v *View) startDisplayLink() (err error) {
+	if err := loadCoreVideo(); err != nil {
+		return err
 	}
-	pool.Send(selDrain)
+
+	blocked(func() { err = v.displayLink() })
+
+	return err
 }
 
-func (v *View) startDisplayLink() error {
+func (v *View) displayLink() error {
 	if v.link == 0 {
-		if err := loadCoreVideo(); err != nil {
-			return err
+		if v.state.event == 0 {
+			if v.state.event = wakeEvent(); v.state.event == 0 {
+				return errors.New("cannot create wake event")
+			}
 		}
 
 		var link uintptr
-		if r := cvCreate(&link); r != 0 || link == 0 {
+		if r := int32(call(cvCreate, uintptr(unsafe.Pointer(&link)))); r != 0 || link == 0 {
 			return fmt.Errorf("cannot create display link: %d", r)
 		}
 
-		v.linkID = linkNext.Add(1)
-		links.Store(v.linkID, v)
-		cvSetCallback(link, cvCallback, v.linkID)
+		call(cvSetCallback, link, fndisplayLink, uintptr(unsafe.Pointer(v.state)))
 		v.link = link
 		v.linkDisplay = 0
 
-		if r := cvStart(link); r != 0 {
+		if r := int32(call(cvStart, link)); r != 0 {
 			v.stopDisplayLink()
 			return fmt.Errorf("cannot start display link: %d", r)
 		}
 	}
 
 	if id := v.screenNumber(); id != 0 && id != v.linkDisplay {
-		cvSetDisplay(v.link, id)
+		call(cvSetDisplay, v.link, uintptr(id))
 		v.linkDisplay = id
 	}
 
@@ -226,27 +311,26 @@ func (v *View) stopDisplayLink() {
 		return
 	}
 
-	cvStop(v.link)
-	cvRelease(v.link)
-	links.Delete(v.linkID)
+	call(cvStop, v.link)
+	call(cvRelease, v.link)
 	v.link = 0
 }
 
 func (v *View) screenNumber() uint32 {
-	screen := v.window.Send(selScreen)
+	screen := send(v.window, selScreen)
 	if screen == 0 {
 		return 0
 	}
 
-	key := objc.ID(objc.GetClass("NSString")).Send(selAlloc).Send(selInitWithUTF8, "NSScreenNumber\x00")
-	defer key.Send(selRelease)
+	key := nsString("NSScreenNumber")
+	defer send(key, selRelease)
 
-	num := screen.Send(selDeviceDescription).Send(selObjectForKey, key)
+	num := send(send(screen, selDeviceDescription), selObjectForKey, key)
 	if num == 0 {
 		return 0
 	}
 
-	return uint32(num.Send(selUnsignedIntValue))
+	return uint32(send(num, selUnsignedIntValue))
 }
 
 // View type.
@@ -256,13 +340,13 @@ type View struct {
 	av      avVideo
 	bg      [3]float64
 
-	app       objc.ID
-	window    objc.ID
-	imageView objc.ID
-	delegate  objc.ID
+	app       uintptr
+	window    uintptr
+	imageView uintptr
+	delegate  uintptr
 
-	mode      objc.ID
-	deviceRGB objc.ID
+	mode      uintptr
+	deviceRGB uintptr
 
 	scale               float64
 	winWidth, winHeight int
@@ -270,11 +354,10 @@ type View struct {
 	running bool
 	created bool
 
+	state       *cocoaState
+	pinner      runtime.Pinner
 	link        uintptr
-	linkID      uintptr
 	linkDisplay uint32
-	vsync       atomic.Uint64
-	waiting     atomic.Bool
 	closed      bool
 	closedFired bool
 	fullscreen  bool
@@ -292,35 +375,10 @@ type View struct {
 	closedHandler        ClosedHandler
 }
 
-func ensureDelegateClass() {
-	delegateOnce.Do(func() {
-		c, err := objc.RegisterClass("ivWindowDelegate", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
-			{
-				Cmd: selWindowWillClose,
-				Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
-					if v := registry[self]; v != nil {
-						v.onClose()
-					}
-				},
-			},
-			{
-				Cmd: selWindowDidResize,
-				Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
-					if v := registry[self]; v != nil {
-						v.onResize()
-					}
-				},
-			},
-		})
-		if err == nil {
-			delegateClass = c
-		}
-	})
-}
-
 // New returns new View.
 func New(args ...any) (*View, error) {
-	v := &View{}
+	v := &View{state: &cocoaState{}}
+	v.pinner.Pin(v.state)
 
 	var opts Options
 	if len(args) > 0 {
@@ -335,56 +393,66 @@ func New(args ...any) (*View, error) {
 		opts.defaults()
 	}
 
-	if _, err := purego.Dlopen("/System/Library/Frameworks/Cocoa.framework/Cocoa", purego.RTLD_GLOBAL|purego.RTLD_LAZY); err != nil {
-		return v, fmt.Errorf("cannot load Cocoa: %w", err)
-	}
-
-	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
-	defer pool.Send(selDrain)
-
-	v.mode = objc.ID(objc.GetClass("NSString")).Send(selAlloc).Send(selInitWithUTF8, "kCFRunLoopDefaultMode\x00")
-	v.deviceRGB = objc.ID(objc.GetClass("NSString")).Send(selAlloc).Send(selInitWithUTF8, "NSDeviceRGBColorSpace\x00")
-
-	v.app = objc.ID(objc.GetClass("NSApplication")).Send(selSharedApplication)
-	v.app.Send(selSetActivationPolicy, nsApplicationActivationPolicyRegular)
-
-	style := nsWindowStyleMaskTitled | nsWindowStyleMaskClosable | nsWindowStyleMaskMiniaturizable | nsWindowStyleMaskResizable
-	rect := NSRect{Size: NSSize{Width: float64(opts.Width), Height: float64(opts.Height)}}
-
-	v.window = objc.ID(objc.GetClass("NSWindow")).Send(selAlloc)
-	v.window = v.window.Send(selInitWindow, rect, uint(style), nsBackingStoreBuffered, false)
-	v.window.Send(selSetReleasedWhenClosed, false)
-	v.window.Send(selSetAcceptsMouseMoved, true)
-
 	col, err := parseHexColor(opts.BackgroundColor)
 	if err != nil {
 		return v, fmt.Errorf("cannot parse color: %w", err)
 	}
 	v.bg = [3]float64{float64(col.R) / 255, float64(col.G) / 255, float64(col.B) / 255}
-	bg := objc.ID(objc.GetClass("NSColor")).Send(selColorSRGB, v.bg[0], v.bg[1], v.bg[2], 1.0)
-	v.window.Send(selSetBackgroundColor, bg)
 
-	v.imageView = objc.ID(objc.GetClass("NSImageView")).Send(selAlloc).Send(selInit)
-	v.imageView.Send(selSetImageScaling, nsImageScaleNone)
-	v.scaling = nsImageScaleNone
-	v.imageView.Send(selSetImageAlignment, nsImageAlignCenter)
-	v.window.Send(selSetContentView, v.imageView)
+	if err := loadCocoa(); err != nil {
+		return v, err
+	}
 
-	ensureDelegateClass()
-	v.delegate = objc.ID(delegateClass).Send(selNew)
-	registry[v.delegate] = v
-	v.window.Send(selSetDelegate, v.delegate)
-
-	v.setWindowTitle(opts.AppID)
-	v.window.Send(selCenter)
-	v.app.Send(selActivateIgnoring, true)
-	v.window.Send(selMakeKeyAndOrderFront, objc.ID(0))
-	v.app.Send(selFinishLaunching)
-
-	v.scale = objc.Send[float64](v.window, selBackingScaleFactor)
-	v.updateSize()
+	blocked(func() { v.create(opts) })
 
 	return v, nil
+}
+
+func (v *View) create(opts Options) {
+	pool := call(fnobjc_autoreleasePoolPush)
+	defer func() { call(fnobjc_autoreleasePoolPop, pool) }()
+
+	v.mode = nsString("kCFRunLoopDefaultMode")
+	v.deviceRGB = nsString("NSDeviceRGBColorSpace")
+
+	v.app = send(clsNSApplication, selSharedApplication)
+	send(v.app, selSetActivationPolicy, nsApplicationActivationPolicyRegular)
+
+	style := nsWindowStyleMaskTitled | nsWindowStyleMaskClosable | nsWindowStyleMaskMiniaturizable | nsWindowStyleMaskResizable
+
+	c := msg(send(clsNSWindow, selAlloc), selInitWindow)
+	c.rect(NSRect{Size: NSSize{Width: float64(opts.Width), Height: float64(opts.Height)}})
+	c.int(uintptr(style))
+	c.int(nsBackingStoreBuffered)
+	c.int(0)
+	v.window = c.call()
+	send(v.window, selSetReleasedWhenClosed, 0)
+	send(v.window, selSetAcceptsMouseMoved, 1)
+
+	c = msg(clsNSColor, selColorSRGB)
+	c.float(v.bg[0])
+	c.float(v.bg[1])
+	c.float(v.bg[2])
+	c.float(1)
+	send(v.window, selSetBackgroundColor, c.call())
+
+	v.imageView = send(send(clsNSImageView, selAlloc), selInit)
+	send(v.imageView, selSetImageScaling, nsImageScaleNone)
+	v.scaling = nsImageScaleNone
+	send(v.imageView, selSetImageAlignment, nsImageAlignCenter)
+	send(v.window, selSetContentView, v.imageView)
+
+	v.delegate = send(delegateClass, selNew)
+	call(fnobject_setIvar, v.delegate, stateIvar, uintptr(unsafe.Pointer(v.state)))
+	send(v.window, selSetDelegate, v.delegate)
+
+	v.setWindowTitle(opts.AppID)
+	send(v.window, selCenter)
+	send(v.app, selActivateIgnoring, 1)
+	send(v.window, selMakeKeyAndOrderFront, 0)
+	send(v.app, selFinishLaunching)
+
+	v.updateSize()
 }
 
 // Driver returns the name of the display driver.
@@ -428,11 +496,11 @@ func (v *View) Present(ctx context.Context, img image.Image) error {
 		return v.run(ctx, func() bool { return !time.Now().Before(next) }, next)
 	}
 
-	seq := v.vsync.Load()
-	v.waiting.Store(true)
-	defer v.waiting.Store(false)
+	seq := v.state.vsync.Load()
+	v.state.waiting.Store(1)
+	defer v.state.waiting.Store(0)
 
-	return v.run(ctx, func() bool { return v.vsync.Load() != seq }, time.Time{})
+	return v.run(ctx, func() bool { return v.state.vsync.Load() != seq }, time.Time{})
 }
 
 func (v *View) markCreated() {
@@ -442,6 +510,14 @@ func (v *View) markCreated() {
 			v.createdHandler()
 		}
 	}
+}
+
+type event struct {
+	typ   int
+	key   int
+	flags uint
+	dy    float64
+	pos   NSPoint
 }
 
 func (v *View) run(ctx context.Context, done func() bool, deadline time.Time) error {
@@ -459,53 +535,85 @@ func (v *View) run(ctx context.Context, done func() bool, deadline time.Time) er
 			return nil
 		}
 
-		pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
-
 		wait := 0.008
 		if !deadline.IsZero() {
 			wait = max(min(wait, time.Until(deadline).Seconds()), 0)
 		}
 
-		date := objc.ID(objc.GetClass("NSDate")).Send(selDateWithInterval, wait)
-		ev := v.app.Send(selNextEvent, nsEventMaskAny, date, v.mode, true)
-		if ev != 0 {
-			if !v.handleEvent(ev) {
-				v.app.Send(selSendEvent, ev)
+		var e event
+		blocked(func() { e = v.next(wait) })
+
+		v.handleEvent(e)
+
+		if f := v.state.flags.Swap(0); f != 0 {
+			if f&stateResize != 0 {
+				v.onResize()
+			}
+			if f&stateClose != 0 {
+				v.onClose()
 			}
 		}
-
-		pool.Send(selDrain)
 	}
 }
 
-// handleEvent dispatches an NSEvent and reports whether it was consumed.
-func (v *View) handleEvent(ev objc.ID) bool {
-	switch int(ev.Send(selType)) {
+func (v *View) next(wait float64) event {
+	pool := call(fnobjc_autoreleasePoolPush)
+	defer func() { call(fnobjc_autoreleasePoolPop, pool) }()
+
+	c := msg(clsNSDate, selDateWithInterval)
+	c.float(wait)
+	date := c.call()
+
+	ev := send(v.app, selNextEvent, nsEventMaskAny, date, v.mode, 1)
+	if ev == 0 {
+		return event{}
+	}
+
+	e := event{typ: int(send(ev, selType))}
+
+	switch e.typ {
 	case nsEventTypeApplicationDefined:
-		return true
+		return e
+	case nsEventTypeKeyDown, nsEventTypeKeyUp:
+		e.key = int(send(ev, selKeyCode)) & 0xffff
+		return e
+	case nsEventTypeFlagsChanged:
+		e.key = int(send(ev, selKeyCode)) & 0xffff
+		e.flags = uint(send(ev, selModifierFlags))
+		return e
+	case nsEventTypeScrollWheel:
+		c := msg(ev, selScrollingDeltaY)
+		e.dy = c.callFloat()
+	case nsEventTypeMouseMoved:
+		c := msg(ev, selLocationInWindow)
+		e.pos = c.callPoint()
+	}
+
+	send(v.app, selSendEvent, ev)
+
+	return e
+}
+
+func (v *View) handleEvent(e event) {
+	switch e.typ {
 	case nsEventTypeKeyDown:
 		if v.keyPressHandler != nil {
-			v.keyPressHandler(int(ev.Send(selKeyCode)) & 0xffff)
+			v.keyPressHandler(e.key)
 		}
-		return true
 	case nsEventTypeKeyUp:
 		if v.keyReleaseHandler != nil {
-			v.keyReleaseHandler(int(ev.Send(selKeyCode)) & 0xffff)
+			v.keyReleaseHandler(e.key)
 		}
-		return true
 	case nsEventTypeFlagsChanged:
-		kc := int(ev.Send(selKeyCode)) & 0xffff
-		flags := uint(ev.Send(selModifierFlags))
-		if flag := modifierFlag(kc); flag != 0 {
-			if flags&flag != 0 {
+		if flag := modifierFlag(e.key); flag != 0 {
+			if e.flags&flag != 0 {
 				if v.keyPressHandler != nil {
-					v.keyPressHandler(kc)
+					v.keyPressHandler(e.key)
 				}
 			} else if v.keyReleaseHandler != nil {
-				v.keyReleaseHandler(kc)
+				v.keyReleaseHandler(e.key)
 			}
 		}
-		return true
 	case nsEventTypeLeftMouseDown:
 		v.button(v.buttonPressHandler, ButtonLeft)
 	case nsEventTypeLeftMouseUp:
@@ -520,21 +628,17 @@ func (v *View) handleEvent(ev objc.ID) bool {
 		v.button(v.buttonReleaseHandler, ButtonMiddle)
 	case nsEventTypeScrollWheel:
 		if v.scrollHandler != nil {
-			dy := objc.Send[float64](ev, selScrollingDeltaY)
-			if dy > 0 {
+			if e.dy > 0 {
 				v.scrollHandler(ScrollUp)
-			} else if dy < 0 {
+			} else if e.dy < 0 {
 				v.scrollHandler(ScrollDown)
 			}
 		}
 	case nsEventTypeMouseMoved:
 		if v.motionHandler != nil {
-			p := objc.Send[NSPoint](ev, selLocationInWindow)
-			v.motionHandler(int(p.X), int(p.Y))
+			v.motionHandler(int(e.pos.X), int(e.pos.Y))
 		}
 	}
-
-	return false
 }
 
 func (v *View) button(handler func(int), button int) {
@@ -576,8 +680,12 @@ func (v *View) FramePath() string {
 }
 
 func (v *View) setImage(img image.Image) {
-	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
-	defer pool.Send(selDrain)
+	blocked(func() { v.showImage(img) })
+}
+
+func (v *View) showImage(img image.Image) {
+	pool := call(fnobjc_autoreleasePoolPush)
+	defer func() { call(fnobjc_autoreleasePoolPop, pool) }()
 
 	if f, ok := img.(*Frame); ok && v.av.usable(f) && v.av.open(v.imageView, v.bg) {
 		if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
@@ -588,7 +696,7 @@ func (v *View) setImage(img image.Image) {
 			err = v.av.show(f, v.video.luma)
 		}
 		if err == nil {
-			v.imageView.Send(selSetImage, objc.ID(0))
+			send(v.imageView, selSetImage, 0)
 			return
 		}
 		v.av.fail()
@@ -598,11 +706,9 @@ func (v *View) setImage(img image.Image) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 
-	rep := objc.ID(objc.GetClass("NSBitmapImageRep")).Send(selAlloc)
-	rep = rep.Send(selInitBitmap, uintptr(0), w, h, 8, 4, true, false, v.deviceRGB, w*4, 32)
-
-	data := objc.Send[unsafe.Pointer](rep, selBitmapData)
-	blitImage(unsafe.Slice((*byte)(data), w*h*4), w, image.Rect(0, 0, w, h), img, false, &v.video)
+	rep := v.bitmap(w, h)
+	data := send(rep, selBitmapData)
+	blitImage(unsafe.Slice((*byte)(pointer(data)), w*h*4), w, image.Rect(0, 0, w, h), img, false, &v.video)
 
 	size := NSSize{Width: float64(w) / v.scale, Height: float64(h) / v.scale}
 	scaling := nsImageScaleNone
@@ -612,35 +718,66 @@ func (v *View) setImage(img image.Image) {
 		scaling = nsImageScaleFit
 	}
 	if scaling != v.scaling {
-		v.imageView.Send(selSetImageScaling, scaling)
+		send(v.imageView, selSetImageScaling, uintptr(scaling))
 		v.scaling = scaling
 	}
-	nsImage := objc.ID(objc.GetClass("NSImage")).Send(selAlloc).Send(selInitWithSize, size)
-	nsImage.Send(selSetCacheMode, nsImageCacheNever)
-	nsImage.Send(selAddRepresentation, rep)
 
-	v.imageView.Send(selSetImage, nsImage)
+	nsImage := newImage(size)
+	send(nsImage, selSetCacheMode, nsImageCacheNever)
+	send(nsImage, selAddRepresentation, rep)
 
-	nsImage.Send(selRelease)
-	rep.Send(selRelease)
+	send(v.imageView, selSetImage, nsImage)
+
+	send(nsImage, selRelease)
+	send(rep, selRelease)
+}
+
+func (v *View) bitmap(w, h int) uintptr {
+	c := msg(send(clsNSBitmapImageRep, selAlloc), selInitBitmap)
+	c.int(0)
+	c.int(uintptr(w))
+	c.int(uintptr(h))
+	c.int(8)
+	c.int(4)
+	c.int(1)
+	c.int(0)
+	c.int(v.deviceRGB)
+	c.int(uintptr(w * 4))
+	c.int(32)
+
+	return c.call()
+}
+
+func newImage(size NSSize) uintptr {
+	c := msg(send(clsNSImage, selAlloc), selInitWithSize)
+	c.size(size)
+
+	return c.call()
 }
 
 func (v *View) setWindowTitle(title string) {
-	ns := objc.ID(objc.GetClass("NSString")).Send(selAlloc).Send(selInitWithUTF8, title+"\x00")
-	v.window.Send(selSetTitle, ns)
-	ns.Send(selRelease)
+	ns := nsString(title)
+	send(v.window, selSetTitle, ns)
+	send(ns, selRelease)
 }
 
 func (v *View) updateSize() {
-	frame := objc.Send[NSRect](v.imageView, selFrame)
-	backing := objc.Send[NSSize](v.imageView, selConvertSizeToBacking, frame.Size)
+	c := msg(v.window, selBackingScaleFactor)
+	v.scale = c.callFloat()
+
+	c = msgRect(v.imageView, selFrame)
+	frame := c.callRect()
+
+	c = msg(v.imageView, selConvertSizeToBacking)
+	c.size(frame.Size)
+	backing := c.callSize()
+
 	v.winWidth = int(backing.Width)
 	v.winHeight = int(backing.Height)
 }
 
 func (v *View) onResize() {
-	v.scale = objc.Send[float64](v.window, selBackingScaleFactor)
-	v.updateSize()
+	blocked(v.updateSize)
 
 	if v.resizeHandler != nil {
 		v.resizeHandler(v.winWidth, v.winHeight)
@@ -658,7 +795,7 @@ func (v *View) onClose() {
 
 // ToggleFullscreen toggles window fullscreen.
 func (v *View) ToggleFullscreen() error {
-	v.window.Send(selToggleFullScreen, objc.ID(0))
+	blocked(func() { send(v.window, selToggleFullScreen, 0) })
 	v.fullscreen = !v.fullscreen
 
 	return nil
@@ -671,88 +808,90 @@ func (v *View) Fullscreen() bool {
 
 // Maximize maximizes the window to the available work area.
 func (v *View) Maximize() error {
-	v.window.Send(selZoom, objc.ID(0))
+	blocked(func() { send(v.window, selZoom, 0) })
 
 	return nil
 }
 
 // SetCursor sets the application cursor via NSCursor.
 func (v *View) SetCursor(c Cursor) error {
-	var sel objc.SEL
+	var s uintptr
 	switch c {
 	case CursorPointer:
-		sel = selPointingHandCursor
+		s = selPointingHandCursor
 	case CursorGrab:
-		sel = selOpenHandCursor
+		s = selOpenHandCursor
 	case CursorGrabbing:
-		sel = selClosedHandCursor
+		s = selClosedHandCursor
 	case CursorText:
-		sel = selIBeamCursor
+		s = selIBeamCursor
 	case CursorCrosshair:
-		sel = selCrosshairCursor
+		s = selCrosshairCursor
 	default:
-		sel = selArrowCursor
+		s = selArrowCursor
 	}
 
-	objc.ID(objc.GetClass("NSCursor")).Send(sel).Send(selSet)
+	blocked(func() { send(send(clsNSCursor, s), selSet) })
 
 	return nil
 }
 
 // SetTitle sets window title.
 func (v *View) SetTitle(title string) error {
-	v.setWindowTitle(title)
+	blocked(func() { v.setWindowTitle(title) })
 
 	return nil
 }
 
 // Raise brings the window to the front.
 func (v *View) Raise() error {
-	v.app.Send(selActivateIgnoring, true)
-	v.window.Send(selMakeKeyAndOrderFront, objc.ID(0))
+	blocked(func() {
+		send(v.app, selActivateIgnoring, 1)
+		send(v.window, selMakeKeyAndOrderFront, 0)
+	})
 
 	return nil
 }
 
 // SetIcon sets the application (Dock) icon. macOS has no per-window icon.
 func (v *View) SetIcon(img image.Image) error {
-	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(selAlloc).Send(selInit)
-	defer pool.Send(selDrain)
-
 	src := imageToRGBA(img)
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 
-	rep := objc.ID(objc.GetClass("NSBitmapImageRep")).Send(selAlloc)
-	rep = rep.Send(selInitBitmap, uintptr(0), w, h, 8, 4, true, false, v.deviceRGB, w*4, 32)
+	blocked(func() {
+		pool := call(fnobjc_autoreleasePoolPush)
+		defer func() { call(fnobjc_autoreleasePoolPop, pool) }()
 
-	data := objc.Send[unsafe.Pointer](rep, selBitmapData)
-	dst := unsafe.Slice((*byte)(data), w*h*4)
-	for y := 0; y < h; y++ {
-		so := y * src.Stride
-		copy(dst[y*w*4:(y+1)*w*4], src.Pix[so:so+w*4])
-	}
+		rep := v.bitmap(w, h)
+		dst := unsafe.Slice((*byte)(pointer(send(rep, selBitmapData))), w*h*4)
+		for y := 0; y < h; y++ {
+			so := y * src.Stride
+			copy(dst[y*w*4:(y+1)*w*4], src.Pix[so:so+w*4])
+		}
 
-	size := NSSize{Width: float64(w), Height: float64(h)}
-	nsImage := objc.ID(objc.GetClass("NSImage")).Send(selAlloc).Send(selInitWithSize, size)
-	nsImage.Send(selAddRepresentation, rep)
+		nsImage := newImage(NSSize{Width: float64(w), Height: float64(h)})
+		send(nsImage, selAddRepresentation, rep)
 
-	v.app.Send(selSetAppIconImage, nsImage)
+		send(v.app, selSetAppIconImage, nsImage)
 
-	nsImage.Send(selRelease)
-	rep.Send(selRelease)
+		send(nsImage, selRelease)
+		send(rep, selRelease)
+	})
 
 	return nil
 }
 
 // ScreenSize returns screen dimensions.
 func (v *View) ScreenSize() (int, int) {
-	screen := objc.ID(objc.GetClass("NSScreen")).Send(selMainScreen)
-	if screen == 0 {
-		return 0, 0
-	}
+	var frame NSRect
 
-	frame := objc.Send[NSRect](screen, selFrame)
+	blocked(func() {
+		if screen := send(clsNSScreen, selMainScreen); screen != 0 {
+			c := msgRect(screen, selFrame)
+			frame = c.callRect()
+		}
+	})
 
 	return int(frame.Size.Width * v.scale), int(frame.Size.Height * v.scale)
 }
@@ -769,26 +908,29 @@ func (v *View) Close() error {
 	}
 
 	v.closed = true
-	v.stopDisplayLink()
-	v.av.free()
 
-	v.window.Send(selOrderOut, objc.ID(0))
-	v.window.Send(selClose)
+	blocked(func() {
+		v.stopDisplayLink()
+		v.av.free()
 
-	delete(registry, v.delegate)
+		send(v.window, selOrderOut, 0)
+		send(v.window, selClose)
+		send(v.window, selSetDelegate, 0)
 
-	if v.delegate != 0 {
-		v.delegate.Send(selRelease)
-		v.delegate = 0
-	}
+		send(v.delegate, selRelease)
+		send(v.window, selRelease)
+		send(v.imageView, selRelease)
+		send(v.mode, selRelease)
+		send(v.deviceRGB, selRelease)
 
-	v.window.Send(selRelease)
-	v.window = 0
+		if v.state.event != 0 {
+			send(v.state.event, selRelease)
+		}
+	})
 
-	v.imageView.Send(selRelease)
-	v.mode.Send(selRelease)
-	v.deviceRGB.Send(selRelease)
-	v.imageView, v.mode, v.deviceRGB = 0, 0, 0
+	v.delegate, v.window, v.imageView, v.mode, v.deviceRGB, v.state.event = 0, 0, 0, 0, 0, 0
+	v.state.flags.Store(0)
+	v.pinner.Unpin()
 
 	if v.closedHandler != nil && !v.closedFired {
 		v.closedFired = true
@@ -801,7 +943,7 @@ func (v *View) Close() error {
 // Clear clears the window contents.
 func (v *View) Clear() {
 	if v.imageView != 0 {
-		v.imageView.Send(selSetImage, objc.ID(0))
+		blocked(func() { send(v.imageView, selSetImage, 0) })
 	}
 }
 

@@ -4,7 +4,6 @@ go 1.26.4
 
 require (
 	github.com/NeowayLabs/drm v0.0.0-20190824133025-4939fc0ad345
-	github.com/ebitengine/purego v0.11.3
 	github.com/gen2brain/shm v0.2.2
 	github.com/gen2brain/wl v0.5.26
 	github.com/gen2brain/wl-protocols v0.5.49
