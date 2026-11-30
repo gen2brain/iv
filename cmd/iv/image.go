@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"io"
 	"math"
 	"os"
@@ -330,28 +331,66 @@ func isAnimation(fileName string) bool {
 	return false
 }
 
-func isInRect(x, y int, r image.Rectangle) bool {
-	return r.Min.X <= x && x < r.Max.X && r.Min.Y <= y && y < r.Max.Y
-}
+func composeGIF(g *gif.GIF) []image.Image {
+	screen := image.Rect(0, 0, g.Config.Width, g.Config.Height)
 
-func isTransparent(c color.Color) bool {
-	_, _, _, a := c.RGBA()
+	canvas := image.NewRGBA(screen)
+	frames := make([]image.Image, 0, len(g.Image))
 
-	return a > 0
-}
+	var saved []byte
 
-func restoreGIF(current image.Image, prev image.Image, rect image.Rectangle) *image.RGBA {
-	img := image.NewRGBA(rect)
+	for i, f := range g.Image {
+		r := f.Bounds().Intersect(screen)
 
-	for x := 0; x < rect.Dx(); x++ {
-		for y := 0; y < rect.Dy(); y++ {
-			if isInRect(x, y, current.Bounds()) && isTransparent(current.At(x, y)) {
-				img.Set(x, y, current.At(x, y))
-			} else {
-				img.Set(x, y, prev.At(x, y))
+		disposal := byte(0)
+		if i < len(g.Disposal) {
+			disposal = g.Disposal[i]
+		}
+
+		if disposal == gif.DisposalPrevious {
+			saved = saved[:0]
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				o := canvas.PixOffset(r.Min.X, y)
+				saved = append(saved, canvas.Pix[o:o+r.Dx()*4]...)
+			}
+		}
+
+		var lut [256][4]byte
+		var opaque [256]bool
+		for j, c := range f.Palette {
+			rgba := color.RGBAModel.Convert(c).(color.RGBA)
+			lut[j] = [4]byte{rgba.R, rgba.G, rgba.B, rgba.A}
+			opaque[j] = rgba.A != 0
+		}
+
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			src := f.Pix[f.PixOffset(r.Min.X, y):][:r.Dx()]
+			dst := canvas.Pix[canvas.PixOffset(r.Min.X, y):]
+
+			for x, idx := range src {
+				if opaque[idx] {
+					copy(dst[x*4:x*4+4], lut[idx][:])
+				}
+			}
+		}
+
+		frame := image.NewRGBA(screen)
+		copy(frame.Pix, canvas.Pix)
+		frames = append(frames, frame)
+
+		switch disposal {
+		case gif.DisposalBackground:
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				o := canvas.PixOffset(r.Min.X, y)
+				clear(canvas.Pix[o : o+r.Dx()*4])
+			}
+		case gif.DisposalPrevious:
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				o := canvas.PixOffset(r.Min.X, y)
+				copy(canvas.Pix[o:o+r.Dx()*4], saved[(y-r.Min.Y)*r.Dx()*4:])
 			}
 		}
 	}
 
-	return img
+	return frames
 }

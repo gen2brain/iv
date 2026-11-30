@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"image/color"
+	"image/gif"
 	"testing"
 
 	"github.com/anthonynsimon/bild/transform"
@@ -100,6 +101,85 @@ func TestOrientation(t *testing.T) {
 					t.Errorf("flipH=%v flipV=%v rotation=%d: orientation %d differs from bild", flipH, flipV, rot, orientation(flipH, flipV, rot))
 				}
 			}
+		}
+	}
+}
+
+func TestComposeGIF(t *testing.T) {
+	red := color.RGBA{255, 0, 0, 255}
+	blue := color.RGBA{0, 0, 255, 255}
+	green := color.RGBA{0, 255, 0, 255}
+	clearPx := color.RGBA{}
+	pal := color.Palette{clearPx, red, blue, green}
+
+	frame := func(r image.Rectangle, idx uint8) *image.Paletted {
+		p := image.NewPaletted(r, pal)
+		for i := range p.Pix {
+			p.Pix[i] = idx
+		}
+
+		return p
+	}
+
+	f0 := frame(image.Rect(1, 1, 5, 4), 1)
+	f1 := frame(image.Rect(4, 2, 8, 6), 2)
+	f1.SetColorIndex(4, 2, 0)
+	f2 := frame(image.Rect(0, 0, 2, 2), 3)
+	f3 := frame(image.Rect(6, 5, 8, 6), 3)
+
+	g := &gif.GIF{
+		Image:    []*image.Paletted{f0, f1, f2, f3},
+		Delay:    []int{0, 1, 5, 20},
+		Disposal: []byte{gif.DisposalNone, gif.DisposalBackground, gif.DisposalPrevious, gif.DisposalNone},
+		Config:   image.Config{ColorModel: pal, Width: 8, Height: 6},
+	}
+
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, g); err != nil {
+		t.Fatal(err)
+	}
+
+	dec, err := gif.DecodeAll(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	frames := composeGIF(dec)
+	if len(frames) != 4 {
+		t.Fatalf("%d frames", len(frames))
+	}
+
+	for i, c := range []struct {
+		frame int
+		x, y  int
+		want  color.RGBA
+	}{
+		{0, 0, 0, clearPx},
+		{0, 1, 1, red},
+		{0, 4, 3, red},
+		{0, 5, 1, clearPx},
+		{1, 4, 2, red},
+		{1, 5, 2, blue},
+		{1, 7, 5, blue},
+		{1, 1, 1, red},
+		{2, 0, 0, green},
+		{2, 1, 1, green},
+		{2, 2, 2, red},
+		{2, 5, 2, clearPx},
+		{2, 4, 3, clearPx},
+		{3, 0, 0, clearPx},
+		{3, 1, 1, red},
+		{3, 7, 5, green},
+		{3, 5, 5, clearPx},
+	} {
+		if got := frames[c.frame].(*image.RGBA).RGBAAt(c.x, c.y); got != c.want {
+			t.Errorf("case %d: frame %d at %d,%d = %v, want %v", i, c.frame, c.x, c.y, got, c.want)
+		}
+	}
+
+	for i, f := range frames {
+		if f.Bounds() != image.Rect(0, 0, 8, 6) {
+			t.Errorf("frame %d bounds %v", i, f.Bounds())
 		}
 	}
 }

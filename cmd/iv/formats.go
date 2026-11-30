@@ -113,13 +113,13 @@ func decodeAll(fileInfo info) ([]image.Image, []time.Duration, error) {
 			return images, delay, err
 		}
 
-		images = append(images, ret.Image[0])
-		for i := 1; i < len(ret.Image); i++ {
-			img := restoreGIF(ret.Image[i], images[i-1], images[0].Bounds())
-			images = append(images, img)
-		}
+		images = composeGIF(ret)
 
 		for _, d := range ret.Delay {
+			if d < 2 {
+				d = 10
+			}
+
 			delay = append(delay, time.Duration(d*10)*time.Millisecond)
 		}
 	case "APNG", "PNG":
