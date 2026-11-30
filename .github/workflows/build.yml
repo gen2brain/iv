@@ -63,17 +63,3 @@ jobs:
       - name: Build cmd/iv module
         working-directory: cmd/iv
         run: go build ./...
-
-  tags:
-    name: Build tags
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: cmd/iv
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26'
-      - name: minimal
-        run: go build -tags minimal .

@@ -31,7 +31,6 @@ Add `-ldflags "-s -w"` to strip debug symbols.
 
 ### Build tags
 
-* `minimal` - build support only for JPEG, GIF and PNG (stdlib only)
 * `x11` - use X11 in macOS or Windows (e.g., via [XQuartz](https://en.wikipedia.org/wiki/XQuartz) or [Xming](https://en.wikipedia.org/wiki/Xming))
 
 ### Keybindings
