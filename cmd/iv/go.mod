@@ -12,7 +12,7 @@ require (
 	github.com/gen2brain/folio v0.3.1
 	github.com/gen2brain/gav1d v0.2.10
 	github.com/gen2brain/h265 v0.2.7
-	github.com/gen2brain/iv v0.5.1-0.20261127070939-16f97fa0d1e5
+	github.com/gen2brain/iv v0.6.1-0.20261130103521-1d4c9e015a02
 	github.com/gen2brain/jpegn v0.7.2
 	github.com/gen2brain/jxl v0.2.2
 	github.com/gen2brain/pngn v0.1.3
@@ -41,7 +41,6 @@ require (
 	github.com/holoplot/go-evdev v0.0.0-20260909133534-d873ed210bda // indirect
 	github.com/jezek/xgb v1.3.1 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
-	github.com/pbnjay/pixfont v0.0.0-20200714042608-33b744692567 // indirect
 	github.com/tailscale/win v0.0.0-20260619195133-2d76c33a64c1 // indirect
 	golang.design/x/x11 v0.2.0 // indirect
 	golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920 // indirect
