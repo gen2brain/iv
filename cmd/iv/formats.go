@@ -24,6 +24,7 @@ import (
 	"github.com/mdouchement/hdr"
 	_ "github.com/mdouchement/hdr/codec/pfm"
 	_ "github.com/mdouchement/hdr/codec/rgbe"
+	"github.com/mdouchement/hdr/hdrcolor"
 	"github.com/mdouchement/hdr/tmo"
 	_ "github.com/oov/psd"
 	_ "github.com/samuel/go-pcx/pcx"
@@ -47,6 +48,17 @@ var (
 
 	animationsMime = []string{"image/png", "image/apng", "image/gif", "image/webp", "image/avif", "image/avif-sequence", "image/jxl", "image/heic"}
 )
+
+type hdrFloor struct{ hdr.Image }
+
+func (m hdrFloor) HDRAt(x, y int) hdrcolor.Color {
+	c := m.Image.HDRAt(x, y)
+	if r, g, b, _ := c.HDRRGBA(); r <= 0 && g <= 0 && b <= 0 {
+		return hdrcolor.RGB{R: 1e-6, G: 1e-6, B: 1e-6}
+	}
+
+	return c
+}
 
 var svgMagic = []string{"\xef\xbb\xbf", "<?xml", "<svg", "?<svg", "??<svg", "<!--", "<!DOCTYPE"}
 
@@ -76,7 +88,7 @@ func decodeImage(format string, r io.Reader) (image.Image, error) {
 		}
 
 		if hdrImg, ok := img.(hdr.Image); ok {
-			img = tmo.NewDefaultReinhard05(hdrImg).Perform()
+			img = tmo.NewDefaultReinhard05(hdrFloor{hdrImg}).Perform()
 		}
 
 		return img, nil
