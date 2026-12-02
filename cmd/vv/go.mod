@@ -14,7 +14,7 @@ require (
 	github.com/gen2brain/h265 v0.3.2
 	github.com/gen2brain/hwdec v0.1.0
 	github.com/gen2brain/hwdec/vaapi v0.1.0
-	github.com/gen2brain/iv v0.6.3-0.20261202203607-17ac148327c2
+	github.com/gen2brain/iv v0.6.3-0.20261202213640-5741f05355db
 	github.com/gen2brain/mp3 v0.1.2
 	github.com/gen2brain/mpeg v0.7.0
 	github.com/gen2brain/mpeg4 v0.2.1

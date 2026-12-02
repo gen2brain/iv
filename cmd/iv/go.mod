@@ -12,7 +12,7 @@ require (
 	github.com/gen2brain/folio v0.3.1
 	github.com/gen2brain/gav1d v0.4.1
 	github.com/gen2brain/h265 v0.3.2
-	github.com/gen2brain/iv v0.6.3-0.20261202203607-17ac148327c2
+	github.com/gen2brain/iv v0.6.3-0.20261202213640-5741f05355db
 	github.com/gen2brain/jpegn v0.7.2
 	github.com/gen2brain/jxl v0.2.2
 	github.com/gen2brain/pngn v0.1.3

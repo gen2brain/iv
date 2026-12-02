@@ -24,8 +24,8 @@ github.com/gen2brain/gav1d v0.4.1 h1:OLeEWchwnoV2sHdCYuUJ3NmVzCfFbA1zWUEYKz8hYhY
 github.com/gen2brain/gav1d v0.4.1/go.mod h1:5tgr8NUHPGhwU8PcIMDnP1iESRIsxYRgm/HAUg8WwlY=
 github.com/gen2brain/h265 v0.3.2 h1:VRrTZx+BrFO4yCnweOmdvCN7wQKr/65c1IajIBEjUZI=
 github.com/gen2brain/h265 v0.3.2/go.mod h1:xR/WG8zUmzFC4GpeiRwBX/ERtlu3hamQcAgD76/8rcI=
-github.com/gen2brain/iv v0.6.3-0.20261202203607-17ac148327c2 h1:vt6VTZnzqexAYDa8Mv4n6e9toYkViwpBh9scTHgL704=
-github.com/gen2brain/iv v0.6.3-0.20261202203607-17ac148327c2/go.mod h1:ryMtCwoAgLoliaB4i6QwBpQeSCbGlWgumIc6d8Gu7uQ=
+github.com/gen2brain/iv v0.6.3-0.20261202213640-5741f05355db h1:JkBviEhdNfC72tX/iwMTMuRcCbOK+TkNBRya+vX0DQs=
+github.com/gen2brain/iv v0.6.3-0.20261202213640-5741f05355db/go.mod h1:ryMtCwoAgLoliaB4i6QwBpQeSCbGlWgumIc6d8Gu7uQ=
 github.com/gen2brain/jpegn v0.7.2 h1:oY/DN9iJGU8OgN2ht9nnpCmGunBKsBj6BFSOFd5VlkA=
 github.com/gen2brain/jpegn v0.7.2/go.mod h1:eLK7Phns9KIRBI12Ku4z1yHG9tSR8/lE77rsG9oq9LU=
 github.com/gen2brain/jxl v0.2.2 h1:Lq2F88CkWIPmhUIANthY3W2UfYMeq7NjciKnNC9c6qU=
