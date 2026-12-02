@@ -44,7 +44,7 @@ Small and simple video player.
 * **Containers:** MP4, 3GP, Matroska, WebM, AVI, FLV, IVF, MPEG program stream, raw H.264 and HEVC
 * **Sound:** PulseAudio or ALSA (Linux), OSS (FreeBSD), Core Audio (macOS), WASAPI (Windows)
 * **Playback:** frames shown at the vertical blank and paced by the audio clock, seeking, frame step
-* **Hardware decoding:** `--hwdec` with V4L2, VA-API, VideoToolbox and Direct3D 11, falling back to software
+* **Hardware decoding:** `--hwdec` with V4L2, VA-API (`-tags vaapi`), VideoToolbox and Direct3D 11, falling back to software
 * **Self-contained:** decoders in pure Go, no external runtime dependencies, single static binary
 
 ### Download

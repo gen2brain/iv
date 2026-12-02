@@ -16,6 +16,8 @@ Anything the hardware cannot decode plays in software.
 
 `CGO_ENABLED=0 go install github.com/gen2brain/iv/cmd/vv@latest`
 
+For VA-API on Linux, build with `-tags vaapi`: that binary loads libva at run time and needs glibc. The release binaries are static and decode with V4L2 instead.
+
 Or download the latest binaries from the [releases](https://github.com/gen2brain/iv/releases).
 
 ### Keybindings
