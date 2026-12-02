@@ -230,11 +230,11 @@ func (s hevcAccel) seek(at time.Duration) error { return s.v.Seek(at) }
 type hevcAccelerator struct{ *accelerator }
 
 func (a hevcAccelerator) NewSurface(f hevc.AccelFormat) (any, error) {
-	if f.ChromaFormat != 1 || f.SeparatePlanes || f.RangeExtension || f.BitDepth != f.BitDepthC {
+	if f.ChromaFormat < 1 || f.ChromaFormat > 3 || f.SeparatePlanes || f.BitDepth != f.BitDepthC {
 		return nil, a.fail(hwdec.ErrUnsupported)
 	}
 
-	return a.surface(hwdec.Config{Codec: hwdec.HEVC, Width: f.Width, Height: f.Height, Depth: f.BitDepth, Surfaces: f.MaxDecPicBuffering + 1 + accelHolds})
+	return a.surface(hwdec.Config{Codec: hwdec.HEVC, Width: f.Width, Height: f.Height, Depth: f.BitDepth, Layout: chromaLayout(f.ChromaFormat), Surfaces: f.MaxDecPicBuffering + 1 + accelHolds})
 }
 
 func (a hevcAccelerator) Begin(p *hevc.AccelPicture) error {
