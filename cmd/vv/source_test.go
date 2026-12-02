@@ -414,7 +414,7 @@ func (f *fakeHW) Receive() (hwdec.Surface, time.Duration, error) {
 	defer p.free()
 
 	m := hwdec.Image{
-		Width: p.width, Height: p.height, Depth: 8, StrideY: p.strideY, StrideC: p.strideC,
+		Width: p.width, Height: p.height, Depth: 8, Layout: 420, StrideY: p.strideY, StrideC: p.strideC,
 		Y: bytes.Clone(p.y), Cb: bytes.Clone(p.cb), Cr: bytes.Clone(p.cr),
 	}
 
@@ -558,7 +558,7 @@ func (s *fakeSliceSurface) Map(dst *hwdec.Image) error {
 	defer p.free()
 
 	*dst = hwdec.Image{
-		Width: p.width, Height: p.height, Depth: 8, StrideY: p.strideY, StrideC: p.strideC,
+		Width: p.width, Height: p.height, Depth: 8, Layout: 420, StrideY: p.strideY, StrideC: p.strideC,
 		Y: bytes.Clone(p.y), Cb: bytes.Clone(p.cb), Cr: bytes.Clone(p.cr),
 	}
 
