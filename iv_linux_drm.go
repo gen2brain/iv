@@ -834,7 +834,16 @@ func (v *viewDRM) msInit() error {
 			return fmt.Errorf("cannot retrieve connector: %w", err)
 		}
 
-		if conn.Connection != mode.Connected || len(conn.Modes) == 0 || conn.EncoderID == 0 {
+		if conn.Connection != mode.Connected || len(conn.Modes) == 0 {
+			continue
+		}
+
+		crtc, err := v.findCrtc(res, conn)
+		if err != nil {
+			return err
+		}
+
+		if crtc == 0 {
 			continue
 		}
 
@@ -843,13 +852,7 @@ func (v *viewDRM) msInit() error {
 		modeset.Mode = conn.Modes[0]
 		modeset.Width = conn.Modes[0].Hdisplay
 		modeset.Height = conn.Modes[0].Vdisplay
-
-		encoder, err := mode.GetEncoder(v.dev, conn.EncoderID)
-		if err != nil {
-			return fmt.Errorf("cannot retrieve encoder: %w", err)
-		}
-
-		modeset.Crtc = encoder.CrtcID
+		modeset.Crtc = crtc
 		v.modesets = append(v.modesets, &modeset)
 	}
 
@@ -890,6 +893,44 @@ func (v *viewDRM) msInit() error {
 	}
 
 	return nil
+}
+
+func (v *viewDRM) findCrtc(res *mode.Resources, conn *mode.Connector) (uint32, error) {
+	taken := func(id uint32) bool {
+		for _, m := range v.modesets {
+			if m.Crtc == id {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	if conn.EncoderID != 0 {
+		encoder, err := mode.GetEncoder(v.dev, conn.EncoderID)
+		if err != nil {
+			return 0, fmt.Errorf("cannot retrieve encoder: %w", err)
+		}
+
+		if encoder.CrtcID != 0 && !taken(encoder.CrtcID) {
+			return encoder.CrtcID, nil
+		}
+	}
+
+	for _, id := range conn.Encoders {
+		encoder, err := mode.GetEncoder(v.dev, id)
+		if err != nil {
+			return 0, fmt.Errorf("cannot retrieve encoder: %w", err)
+		}
+
+		for j, crtc := range res.Crtcs {
+			if encoder.PossibleCrtcs&(1<<uint(j)) != 0 && !taken(crtc) {
+				return crtc, nil
+			}
+		}
+	}
+
+	return 0, nil
 }
 
 func (v *viewDRM) kbInit() error {
@@ -1310,11 +1351,12 @@ var (
 
 // drmPlane is an overlay plane that scans out NV12 frames, scaled and converted by the display engine.
 type drmPlane struct {
-	id    uint32
-	props map[string]uint32
-	enc   map[int]uint64
-	rng   [2]uint64
-	hasCS bool
+	id      uint32
+	formats []uint32
+	props   map[string]uint32
+	enc     map[int]uint64
+	rng     [2]uint64
+	hasCS   bool
 
 	fbs      [2]yuvFB
 	next     int
@@ -1328,7 +1370,7 @@ type drmPlane struct {
 	direct   bool
 
 	imports    map[*Buffer]*planeImport
-	noImport   bool
+	noImport   map[uint32]bool
 	shown, old *planeImport
 }
 
@@ -1429,7 +1471,7 @@ func (v *viewDRM) overlayPlane(id uint32, crtcIndex int) *drmPlane {
 	}
 
 	props, values := v.objectProps(id, drmModeObjectPlane)
-	p := &drmPlane{id: id, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}, halved: map[planeKey]bool{}, noDirect: map[planeKey]bool{}, noScale: map[planeKey]bool{}}
+	p := &drmPlane{id: id, formats: formats[:min(int(gp.countFormatTypes), len(formats))], noImport: map[uint32]bool{}, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}, halved: map[planeKey]bool{}, noDirect: map[planeKey]bool{}, noScale: map[planeKey]bool{}}
 
 	isOverlay := false
 	for i, pid := range props {
@@ -1535,9 +1577,9 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 		return false
 	}
 
-	imported := f.Buffer != nil && f.OSD == nil && !p.noImport
-	direct := imported && f.Buffer.Format == drmFormatNV12
-	scale := imported && f.Scale != nil
+	imported := f.Buffer != nil && f.OSD == nil
+	direct := imported && slices.Contains(p.formats, f.Buffer.Format) && !p.noImport[f.Buffer.Format]
+	scale := imported && f.Scale != nil && !p.noImport[drmFormatNV12]
 	if !direct && !scale && f.load() != nil {
 		return false
 	}
@@ -1583,7 +1625,7 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 		case errors.Is(err, unix.ERANGE):
 			p.noDirect[key] = true
 		case err != nil:
-			p.noImport = true
+			p.noImport[f.Buffer.Format] = true
 		}
 	}
 

@@ -100,6 +100,7 @@ type directMode struct {
 const (
 	drmFormatNV12 = 'N' | 'V'<<8 | '1'<<16 | '2'<<24
 	drmFormatP010 = 'P' | '0'<<8 | '1'<<16 | '0'<<24
+	drmFormatP030 = 'P' | '0'<<8 | '3'<<16 | '0'<<24
 )
 
 func (d *directMode) on() bool { return d != nil && d.n.Load() < maxLoads }

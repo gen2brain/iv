@@ -346,13 +346,22 @@ func newAccelVP9(f *os.File, t track, total time.Duration, soft source, direct *
 type vp9Accelerator struct{ *accelerator }
 
 func (a vp9Accelerator) NewSurface(f vp9.AccelFormat) (any, error) {
-	if f.SubsamplingX != 1 || f.SubsamplingY != 1 {
+	layout := 0
+
+	switch {
+	case f.SubsamplingX == 1 && f.SubsamplingY == 1:
+		layout = 420
+	case f.SubsamplingX == 1 && f.SubsamplingY == 0:
+		layout = 422
+	case f.SubsamplingX == 0 && f.SubsamplingY == 0:
+		layout = 444
+	default:
 		return nil, a.fail(hwdec.ErrUnsupported)
 	}
 
-	c := hwdec.Config{Codec: hwdec.VP9, Width: f.Width, Height: f.Height, Depth: f.BitDepth, Surfaces: 8 + 1 + accelHolds}
+	c := hwdec.Config{Codec: hwdec.VP9, Width: f.Width, Height: f.Height, Depth: f.BitDepth, Layout: layout, Surfaces: 8 + 1 + accelHolds}
 
-	if k := a.cfg; a.d != nil && k.Codec == c.Codec && k.Depth == c.Depth && k.Width >= c.Width && k.Height >= c.Height {
+	if k := a.cfg; a.d != nil && k.Codec == c.Codec && k.Depth == c.Depth && k.Layout == c.Layout && k.Width >= c.Width && k.Height >= c.Height {
 		c.Width, c.Height = k.Width, k.Height
 	}
 
@@ -450,7 +459,7 @@ func mapPicture(q *picture, surface hwdec.Surface, img *hwdec.Image) error {
 		return err
 	}
 
-	if img.Width < q.cropX+q.cropW || img.Height < q.cropY+q.cropH {
+	if img.Width < q.cropX+q.cropW || img.Height < q.cropY+q.cropH || img.Layout != chromaLayout(q.chroma) {
 		return hwdec.ErrCorrupt
 	}
 
@@ -459,6 +468,17 @@ func mapPicture(q *picture, surface hwdec.Surface, img *hwdec.Image) error {
 	q.strideY, q.strideC = img.StrideY, img.StrideC
 
 	return nil
+}
+
+func chromaLayout(format int) int {
+	switch format {
+	case 2:
+		return 422
+	case 3:
+		return 444
+	}
+
+	return 420
 }
 
 // share returns the memory of surface for the display, nil when it cannot be shared.
@@ -514,6 +534,10 @@ func (s *accelSource) share(surface hwdec.Surface, q *picture) (*iv.Buffer, erro
 
 	if err != nil {
 		return nil, err
+	}
+
+	if m.Format != drmFormatNV12 && m.Format != drmFormatP010 && m.Format != drmFormatP030 {
+		return nil, nil
 	}
 
 	if m.Width < q.cropX+q.cropW || m.Height < q.cropY+q.cropH {
