@@ -731,7 +731,7 @@ func (v *viewWayland) onToplevelClose(_ any, _ xdg.Toplevel) error {
 func (v *viewWayland) onCapabilities(_ any, self wl.Seat, caps wl.SeatCapability) error {
 	if caps&wl.SeatCapabilityKeyboard != 0 && v.keyboard == (wl.Keyboard{}) {
 		v.keyboard = self.GetKeyboard()
-		v.keyboard.SetListener(wl.KeyboardListener{Leave: v.onKeyboardLeave, Key: v.onKey, RepeatInfo: v.onRepeatInfo}, nil)
+		v.keyboard.SetListener(wl.KeyboardListener{Keymap: v.onKeymap, Leave: v.onKeyboardLeave, Key: v.onKey, RepeatInfo: v.onRepeatInfo}, nil)
 	}
 
 	if caps&wl.SeatCapabilityPointer != 0 && v.pointer == (wl.Pointer{}) {
@@ -751,6 +751,12 @@ func (v *viewWayland) onCapabilities(_ any, self wl.Seat, caps wl.SeatCapability
 			v.hasCursor = true
 		}
 	}
+
+	return nil
+}
+
+func (v *viewWayland) onKeymap(_ any, _ wl.Keyboard, _ wl.KeyboardKeymapFormat, fd int, _ uint32) error {
+	_ = unix.Close(fd)
 
 	return nil
 }
