@@ -14,6 +14,7 @@ Applications: [iv](cmd/iv/README.md), an image viewer, and [vv](cmd/vv/README.md
 * **No cgo:** builds and cross-compiles with `CGO_ENABLED=0`
 * **Images:** `Display` shows an `image.Image` fitted to the window, `Present` shows it at the next vertical blank
 * **Video:** `PresentFrame` shows YCbCr frames, converted and scaled in hardware where the platform can: XVideo or XRender (X11), NV12 shm or dmabuf, else wp_viewporter (Wayland), planes (DRM), Direct3D 11 (Windows), AVSampleBufferDisplayLayer (macOS)
+* **GPU frames:** `Frame.Buffer` shows a picture already in GPU memory without a copy: dmabuf (Wayland, DRM planes), shared textures (Direct3D 11), CVPixelBuffer (macOS)
 * **Input:** key, button, motion, scroll, enter and leave handlers
 * **Window:** title, icon, cursors, fullscreen, maximize, resize and close handlers
 
@@ -43,6 +44,7 @@ Small and simple video player.
 * **Containers:** MP4, 3GP, Matroska, WebM, AVI, FLV, IVF, MPEG program stream, raw H.264 and HEVC
 * **Sound:** PulseAudio or ALSA (Linux), OSS (FreeBSD), Core Audio (macOS), WASAPI (Windows)
 * **Playback:** frames shown at the vertical blank and paced by the audio clock, seeking, frame step
+* **Hardware decoding:** `--hwdec` with V4L2, VA-API, VideoToolbox and Direct3D 11, falling back to software
 * **Self-contained:** decoders in pure Go, no external runtime dependencies, single static binary
 
 ### Download

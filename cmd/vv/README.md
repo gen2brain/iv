@@ -8,7 +8,8 @@ Raw H.264 and HEVC Annex B streams are read from a file or from stdin (`-`).
 Sound goes to PulseAudio, else ALSA (Linux), OSS (FreeBSD), Core Audio (macOS) and WASAPI (Windows).
 Without a sound device the video plays silently.
 
-With `--hwdec`, H.264 and HEVC are decoded by the hardware: V4L2 (Linux), VideoToolbox (macOS), and VA-API in a build with `-tags vaapi`.
+With `--hwdec`, H.264, HEVC, VP9 and AV1 are decoded by the hardware: V4L2 (Linux), VideoToolbox (macOS), Direct3D 11 (Windows),
+and VA-API in a build with `-tags vaapi`. The decoded pictures go to the display without a copy where it can take them.
 Anything the hardware cannot decode plays in software.
 
 ### Installation
