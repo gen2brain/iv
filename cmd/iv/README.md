@@ -1,6 +1,6 @@
 ## iv
 
-Small and simple image viewer, built on the [iv](../../README.md) library.
+Small and simple image viewer, built on the [iv](../../) library.
 
 ![screenshot](resources/screenshot.jpg)
 

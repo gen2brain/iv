@@ -1,6 +1,6 @@
 ## vv
 
-Small and simple video player, built on the [iv](../../README.md) library. Every decoder is pure Go.
+Small and simple video player, built on the [iv](../../) library. Every decoder is pure Go.
 
 Pictures of 8 to 16 bits in 4:2:0, 4:2:2 or 4:4:4 are shown with the stream's color matrix and range.
 Raw H.264 and HEVC Annex B streams are read from a file or from stdin (`-`).

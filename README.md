@@ -4,7 +4,7 @@
 
 Native windows for images and video in pure Go, without cgo.
 
-Applications: [iv](cmd/iv/README.md), an image viewer, and [vv](cmd/vv/README.md), a video player.
+Applications: [iv](cmd/iv/), an image viewer, and [vv](cmd/vv/), a video player.
 
 ![screenshot](cmd/iv/resources/screenshot.jpg)
 
@@ -22,7 +22,7 @@ On wlroots compositors (labwc, sway, ...) set `WLR_RENDERER=vulkan`, the default
 
 ### Applications
 
-#### [iv](cmd/iv/README.md)
+#### [iv](cmd/iv/)
 
 Small and simple image viewer.
 
@@ -35,7 +35,7 @@ Small and simple image viewer.
 * **Clipboard:** copy the current image, or its path, to the clipboard
 * **Self-contained:** no external runtime dependencies, single static binary
 
-#### [vv](cmd/vv/README.md)
+#### [vv](cmd/vv/)
 
 Small and simple video player.
 
