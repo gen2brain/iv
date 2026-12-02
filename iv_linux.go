@@ -87,16 +87,37 @@ func (v *View) Driver() string {
 
 // Display displays image, optional argument is the title of the window.
 func (v *View) Display(ctx context.Context, img image.Image, args ...any) error {
+	if err := v.prepare(img); err != nil {
+		return err
+	}
+
 	return v.viewer.Display(ctx, img, args...)
 }
 
 // Present displays image and waits until it is on screen at a vertical blank, or ctx is done.
 func (v *View) Present(ctx context.Context, img image.Image) error {
+	if err := v.prepare(img); err != nil {
+		return err
+	}
+
 	return v.viewer.Present(ctx, img)
+}
+
+func (v *View) prepare(img image.Image) error {
+	switch v.viewer.(type) {
+	case *viewWayland, *viewDRM:
+		return nil
+	}
+
+	return loadImage(img)
 }
 
 // PresentFrame presents a video frame like Present, converting and scaling it as the backend allows.
 func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
+	if err := v.prepare(f); err != nil {
+		return err
+	}
+
 	return v.viewer.PresentFrame(ctx, f)
 }
 

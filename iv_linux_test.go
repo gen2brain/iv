@@ -277,7 +277,7 @@ func TestFeedbackLinearNV12(t *testing.T) {
 		binary.NativeEndian.PutUint64(b[8:], modifier)
 		return b
 	}
-	table := slices.Concat(entry(0x34325258, 0), entry(drmFormatNV12, 0x0100000000000001), entry(drmFormatNV12, 0))
+	table := slices.Concat(entry(0x34325258, 0), entry(drmFormatNV12, 0x0100000000000001), entry(drmFormatNV12, 0), entry(drmFormatP010, 5))
 	index := func(i ...uint16) []byte {
 		b := make([]byte, 2*len(i))
 		for k, v := range i {
@@ -288,15 +288,16 @@ func TestFeedbackLinearNV12(t *testing.T) {
 
 	for _, c := range []struct {
 		idx  []byte
-		want bool
+		want []yuvLayout
 	}{
-		{index(0, 1), false},
-		{index(2), true},
-		{index(0, 1, 2), true},
-		{index(7), false},
-		{index(), false},
+		{index(0, 1), []yuvLayout{{drmFormatNV12, 0x0100000000000001}}},
+		{index(2), []yuvLayout{{drmFormatNV12, 0}}},
+		{index(0, 1, 2), []yuvLayout{{drmFormatNV12, 0x0100000000000001}, {drmFormatNV12, 0}}},
+		{index(3), []yuvLayout{{drmFormatP010, 5}}},
+		{index(7), nil},
+		{index(), nil},
 	} {
-		if got := feedbackHasLinearNV12(table, c.idx); got != c.want {
+		if got := feedbackYUV(table, c.idx); !slices.Equal(got, c.want) {
 			t.Errorf("indices %v: %v, want %v", c.idx, got, c.want)
 		}
 	}
@@ -434,5 +435,220 @@ func TestDRMSignalCloses(t *testing.T) {
 	}
 	if !closed {
 		t.Error("closed handler not called")
+	}
+}
+
+func TestImportHolds(t *testing.T) {
+	type counted struct {
+		b    *importedBuf
+		f    *Frame
+		refs int
+	}
+
+	newFrame := func() *counted {
+		c := &counted{b: &importedBuf{ready: true}}
+		c.f = &Frame{Ref: func() { c.refs++ }, Unref: func() { c.refs-- }}
+
+		return c
+	}
+
+	var y wlYUV
+
+	show := func(c *counted) {
+		if y.current != c.b {
+			c.b.hold(c.f)
+			c.b.busy = true
+		}
+
+		y.setCurrent(c.b)
+	}
+
+	a, b := newFrame(), newFrame()
+
+	show(a)
+	show(a)
+
+	if a.refs != 1 {
+		t.Fatalf("shown twice: %d references", a.refs)
+	}
+
+	y.released(a.b)
+
+	if a.refs != 1 {
+		t.Fatalf("released while current: %d references", a.refs)
+	}
+
+	show(b)
+
+	if a.refs != 0 || b.refs != 1 {
+		t.Fatalf("replaced after its release: %d and %d references", a.refs, b.refs)
+	}
+
+	show(a)
+
+	if a.refs != 1 || b.refs != 1 {
+		t.Fatalf("replaced before its release: %d and %d references", a.refs, b.refs)
+	}
+
+	y.released(b.b)
+
+	if b.refs != 0 {
+		t.Fatalf("released after it was replaced: %d references", b.refs)
+	}
+
+	y.setCurrent(nil)
+
+	if a.refs != 1 {
+		t.Fatalf("hidden before its release: %d references", a.refs)
+	}
+
+	y.released(a.b)
+	y.released(a.b)
+
+	if a.refs != 0 {
+		t.Fatalf("after all releases: %d references", a.refs)
+	}
+}
+
+func TestImportable(t *testing.T) {
+	y := wlYUV{hasCRM: true, layouts: map[yuvLayout]bool{{drmFormatNV12, 7}: true}, matrices: map[[2]uint32]bool{}}
+
+	frame := func() *Frame {
+		return &Frame{Matrix: 709, Buffer: &Buffer{Format: drmFormatNV12, Modifier: 7, Planes: make([]BufferPlane, 2)}}
+	}
+
+	y.matrices[colorKey(frame())] = true
+
+	if !y.importable(frame()) {
+		t.Error("refused")
+	}
+
+	for name, change := range map[string]func(f *Frame){
+		"no buffer": func(f *Frame) { f.Buffer = nil },
+		"format":    func(f *Frame) { f.Buffer.Format++ },
+		"modifier":  func(f *Frame) { f.Buffer.Modifier++ },
+		"planes":    func(f *Frame) { f.Buffer.Planes = f.Buffer.Planes[:1] },
+		"matrix":    func(f *Frame) { f.Matrix = 601 },
+		"range":     func(f *Frame) { f.FullRange = true },
+		"coding":    func(f *Frame) { f.Matrix = MatrixGBR },
+	} {
+		f := frame()
+		change(f)
+
+		if y.importable(f) {
+			t.Errorf("%s accepted", name)
+		}
+	}
+
+	y.rejected = map[yuvLayout]bool{{drmFormatNV12, 7}: true}
+
+	if y.importable(frame()) {
+		t.Error("accepted after a rejection")
+	}
+}
+
+func TestOSDOverlay(t *testing.T) {
+	pic := image.Rect(0, 0, 1920, 1080)
+
+	for _, c := range []struct{ mask, shown, want image.Rectangle }{
+		{image.Rect(32, 1000, 232, 1048), pic, image.Rect(32, 1000, 232, 1048)},
+		{image.Rect(32, 1000, 232, 1048), image.Rect(0, 30, 960, 570), image.Rect(16, 530, 116, 554)},
+		{image.Rect(1800, 1000, 2100, 1048), pic, image.Rect(1800, 1000, 1920, 1048)},
+	} {
+		if got := osdRect(c.mask, pic, c.shown); got != c.want {
+			t.Errorf("%v in %v: %v, want %v", c.mask, c.shown, got, c.want)
+		}
+	}
+
+	m := image.NewAlpha(image.Rect(5, 6, 8, 8))
+	for i := range m.Pix {
+		m.Pix[i] = uint8(10 + i)
+	}
+
+	dst := make([]byte, 3*2*4)
+	osdPixels(dst, m)
+
+	for i, v := range dst {
+		if want := uint8(10 + i/4); v != want {
+			t.Fatalf("byte %d is %d, want %d", i, v, want)
+		}
+	}
+}
+
+func TestFrameLoad(t *testing.T) {
+	f := &Frame{YCbCr: &image.YCbCr{Rect: image.Rect(0, 0, 4, 2)}}
+	if err := f.load(); err != nil {
+		t.Fatal(err)
+	}
+
+	f.Buffer = &Buffer{}
+	if err := f.load(); err == nil {
+		t.Error("loaded without a Load")
+	}
+
+	n := 0
+	f.Load = func() error {
+		n++
+		*f.YCbCr = *image.NewYCbCr(f.Rect, image.YCbCrSubsampleRatio420)
+
+		return nil
+	}
+
+	for range 2 {
+		if err := loadImage(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n != 1 {
+		t.Errorf("loaded %d times", n)
+	}
+}
+
+func TestPlaneHolds(t *testing.T) {
+	refs := map[*planeImport]int{}
+
+	newImport := func() *planeImport {
+		i := &planeImport{}
+		refs[i] = 1
+		i.unref = func() { refs[i]-- }
+
+		return i
+	}
+
+	var p drmPlane
+
+	a, b, c := newImport(), newImport(), newImport()
+
+	p.flipTo(a)
+	p.flipTo(b)
+
+	if refs[a] != 1 || refs[b] != 1 {
+		t.Fatalf("released before the flip that replaced it completed: %v %v", refs[a], refs[b])
+	}
+
+	p.flipTo(c)
+
+	if refs[a] != 0 || refs[b] != 1 || refs[c] != 1 {
+		t.Fatalf("after the third flip: %v %v %v", refs[a], refs[b], refs[c])
+	}
+
+	p.flipTo(c)
+
+	if refs[b] != 0 || refs[c] != 1 {
+		t.Fatalf("same frame again: %v %v", refs[b], refs[c])
+	}
+
+	p.flipTo(nil)
+	p.flipTo(nil)
+
+	if refs[c] != 0 {
+		t.Fatalf("after hiding: %v", refs[c])
+	}
+
+	p.flipTo(nil)
+
+	if refs[c] != 0 {
+		t.Fatalf("released twice: %v", refs[c])
 	}
 }

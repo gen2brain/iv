@@ -5,6 +5,8 @@ package iv
 import (
 	"fmt"
 	"image"
+	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -21,6 +23,7 @@ var (
 	iidID3D11Texture2D     = windows.GUID{Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89, Data4: [8]byte{0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}}
 	iidID3D11VideoDevice   = windows.GUID{Data1: 0x10ec4d5b, Data2: 0x975a, Data3: 0x4689, Data4: [8]byte{0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33}}
 	iidID3D11VideoContext  = windows.GUID{Data1: 0x61f21c45, Data2: 0x3c0e, Data3: 0x4a74, Data4: [8]byte{0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4}}
+	iidID3D10Multithread   = windows.GUID{Data1: 0x9b7e4e00, Data2: 0x342c, Data3: 0x4106, Data4: [8]byte{0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}}
 	iidID3D11VideoContext1 = windows.GUID{Data1: 0xa7f026da, Data2: 0xa5f8, Data3: 0x4487, Data4: [8]byte{0xa5, 0x64, 0x15, 0xe3, 0x43, 0x57, 0x65, 0x1e}}
 )
 
@@ -38,6 +41,11 @@ const (
 	vtSwapResizeBuffers          = 13
 
 	vtDeviceCreateTexture2D = 5
+	vtDeviceGetImmediate    = 40
+	vtChildGetDevice        = 3
+	vtMultithreadEnter      = 3
+	vtMultithreadLeave      = 4
+	vtMultithreadProtect    = 5
 	vtContextMap            = 14
 	vtContextUnmap          = 15
 	vtContextCopyResource   = 47
@@ -66,6 +74,8 @@ const (
 const (
 	dxgiFormatB8G8R8A8 = 87
 	dxgiFormatNV12     = 103
+	dxgiFormatP010     = 104
+	bufferFormatP010   = 'P' | '0'<<8 | '1'<<16 | '0'<<24
 
 	d3dDriverTypeHardware = 1
 	d3dCreateBGRASupport  = 0x20
@@ -91,6 +101,10 @@ const (
 	d3dVPNominalLimited = 1 << 4
 	d3dVPNominalFull    = 2 << 4
 )
+
+func pointer(p uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+}
 
 type comObject struct {
 	vtbl *[128]uintptr
@@ -188,9 +202,56 @@ type d3dVideo struct {
 	texW, texH         int
 	srcW, srcH         int
 	contentW, contentH int
+	format             uint32
+
+	views    map[d3dViewKey]*comObject
+	noDirect bool
 
 	loaded bool
 	broken bool
+}
+
+type d3dViewKey struct {
+	tex   uintptr
+	index int
+}
+
+var (
+	sharedOnce   sync.Once
+	sharedDevice *comObject
+	sharedLock   *comObject
+)
+
+// D3D11Device returns the ID3D11Device that frames are shown with, zero without Direct3D 11.
+func D3D11Device() uintptr {
+	return uintptr(unsafe.Pointer(shared()))
+}
+
+func shared() *comObject {
+	sharedOnce.Do(func() {
+		if _d3d11CreateDevice.Find() != nil {
+			return
+		}
+
+		var (
+			dev   *comObject
+			level uint32
+		)
+
+		hr, _, _ := _d3d11CreateDevice.Call(0, d3dDriverTypeHardware, 0, d3dCreateBGRASupport|d3dCreateVideoSupport, 0, 0,
+			d3dSDKVersion, uintptr(unsafe.Pointer(&dev)), uintptr(unsafe.Pointer(&level)), 0)
+		if failed(hr) || dev == nil {
+			return
+		}
+
+		if sharedLock = dev.query(&iidID3D10Multithread); sharedLock != nil {
+			sharedLock.call(vtMultithreadProtect, 1)
+		}
+
+		sharedDevice = dev
+	})
+
+	return sharedDevice
 }
 
 // open creates the device and video interfaces, or marks D3D unusable.
@@ -203,14 +264,15 @@ func (d *d3dVideo) open() bool {
 	}
 
 	d.broken = true
-	if _d3d11CreateDevice.Find() != nil {
+
+	d.device = shared()
+	if d.device == nil {
 		return false
 	}
 
-	var level uint32
-	hr, _, _ := _d3d11CreateDevice.Call(0, d3dDriverTypeHardware, 0, d3dCreateBGRASupport|d3dCreateVideoSupport, 0, 0,
-		d3dSDKVersion, uintptr(unsafe.Pointer(&d.device)), uintptr(unsafe.Pointer(&level)), uintptr(unsafe.Pointer(&d.context)))
-	if failed(hr) || d.device == nil || d.context == nil {
+	d.device.call(1)
+	d.device.call(vtDeviceGetImmediate, uintptr(unsafe.Pointer(&d.context)))
+	if d.context == nil {
 		d.fail()
 		return false
 	}
@@ -248,7 +310,9 @@ func (d *d3dVideo) fail() {
 }
 
 func (d *d3dVideo) free() {
+	defer lockDevice()()
 	d.stop()
+	d.freeViews()
 	release(&d.inView, &d.tex, &d.staging, &d.proc, &d.enum)
 	release(&d.factory, &d.vctx1, &d.vctx, &d.vdev, &d.context, &d.device)
 	d.texW, d.texH, d.contentW, d.contentH = 0, 0, 0, 0
@@ -259,6 +323,8 @@ func (d *d3dVideo) stop() {
 	if d.swap == nil {
 		return
 	}
+
+	defer lockDevice()()
 
 	release(&d.outView, &d.swap)
 	d.context.call(vtContextClearState)
@@ -308,12 +374,13 @@ func (d *d3dVideo) ensureSwap(hwnd win.HWND, w, h int) error {
 	return nil
 }
 
-func (d *d3dVideo) ensureProcessor(sw, sh, w, h int) error {
-	if d.proc != nil && d.contentW == w && d.contentH == h && d.srcW == sw && d.srcH == sh {
+func (d *d3dVideo) ensureProcessor(sw, sh, w, h int, format uint32) error {
+	if d.proc != nil && d.contentW == w && d.contentH == h && d.srcW == sw && d.srcH == sh && d.format == format {
 		return nil
 	}
 
 	release(&d.outView, &d.inView, &d.proc, &d.enum)
+	d.freeViews()
 
 	desc := d3dVPContentDesc{inputRateNum: 60, inputRateDen: 1, inputWidth: uint32(sw), inputHeight: uint32(sh),
 		outRateNum: 60, outRateDen: 1, outputWidth: uint32(w), outputHeight: uint32(h)}
@@ -322,17 +389,75 @@ func (d *d3dVideo) ensureProcessor(sw, sh, w, h int) error {
 	}
 
 	var support uint32
-	if failed(d.enum.call(vtEnumCheckFormat, dxgiFormatNV12, uintptr(unsafe.Pointer(&support)))) || support&d3dFormatSupportIn == 0 {
-		return fmt.Errorf("video processor does not take NV12")
+	if failed(d.enum.call(vtEnumCheckFormat, uintptr(format), uintptr(unsafe.Pointer(&support)))) || support&d3dFormatSupportIn == 0 {
+		return fmt.Errorf("video processor does not take format %d", format)
 	}
 
 	if hr := d.vdev.call(vtVideoCreateProcessor, uintptr(unsafe.Pointer(d.enum)), 0, uintptr(unsafe.Pointer(&d.proc))); failed(hr) {
 		return fmt.Errorf("cannot create video processor: 0x%08x", uint32(hr))
 	}
 
-	d.contentW, d.contentH, d.srcW, d.srcH = w, h, sw, sh
+	d.contentW, d.contentH, d.srcW, d.srcH, d.format = w, h, sw, sh, format
 
 	return nil
+}
+
+func lockDevice() func() {
+	if sharedLock == nil {
+		return func() {}
+	}
+
+	runtime.LockOSThread()
+	sharedLock.call(vtMultithreadEnter)
+
+	return func() {
+		sharedLock.call(vtMultithreadLeave)
+		runtime.UnlockOSThread()
+	}
+}
+
+func (d *d3dVideo) freeViews() {
+	for k, v := range d.views {
+		release(&v)
+		delete(d.views, k)
+	}
+}
+
+// direct reports whether f.Buffer is a texture of this device the processor can read.
+func (d *d3dVideo) direct(f *Frame) bool {
+	b := f.Buffer
+	if b == nil || b.Texture == 0 || d.noDirect || f.OSD != nil || f.YCbCr == nil || len(f.YCbCr.Y) > 0 || !d.open() {
+		return false
+	}
+
+	var dev *comObject
+	(*comObject)(pointer(b.Texture)).call(vtChildGetDevice, uintptr(unsafe.Pointer(&dev)))
+	same := dev == d.device
+	release(&dev)
+
+	return same
+}
+
+func (d *d3dVideo) bufferView(b *Buffer) (*comObject, error) {
+	key := d3dViewKey{b.Texture, b.Index}
+	if v := d.views[key]; v != nil {
+		return v, nil
+	}
+
+	if d.views == nil {
+		d.views = map[d3dViewKey]*comObject{}
+	}
+
+	var v *comObject
+	desc := d3dVPInputViewDesc{viewDimension: 1, arraySlice: uint32(b.Index)}
+	if hr := d.vdev.call(vtVideoCreateInputView, b.Texture, uintptr(unsafe.Pointer(d.enum)),
+		uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&v))); failed(hr) {
+		return nil, fmt.Errorf("cannot create input view: 0x%08x", uint32(hr))
+	}
+
+	d.views[key] = v
+
+	return v, nil
 }
 
 func (d *d3dVideo) ensureTextures(w, h int) error {
@@ -418,21 +543,51 @@ func (d *d3dVideo) show(hwnd win.HWND, w, h int, f *Frame, bg [4]float32, luma [
 		return false, nil
 	}
 
+	defer lockDevice()()
+
 	sw, sh := f.Rect.Dx(), f.Rect.Dy()
 	if err := d.ensureSwap(hwnd, w, h); err != nil {
 		return false, err
 	}
-	if err := d.ensureProcessor(sw, sh, w, h); err != nil {
-		return false, err
-	}
-	if err := d.ensureTextures((sw+1)&^1, (sh+1)&^1); err != nil {
-		return false, err
-	}
 
-	if upload || !d.loaded {
-		if err := d.upload(f, luma); err != nil {
+	b := f.Buffer
+	direct := b != nil && b.Texture != 0 && len(f.YCbCr.Y) == 0
+
+	src := win.RECT{Right: int32(sw), Bottom: int32(sh)}
+	input := d.inView
+
+	if direct {
+		format := uint32(dxgiFormatNV12)
+		if b.Format == bufferFormatP010 {
+			format = dxgiFormatP010
+		}
+
+		if err := d.ensureProcessor(b.Width, b.Height, w, h, format); err != nil {
 			return false, err
 		}
+
+		v, err := d.bufferView(b)
+		if err != nil {
+			return false, err
+		}
+
+		input = v
+		src = win.RECT{Left: int32(b.X), Top: int32(b.Y), Right: int32(b.X + sw), Bottom: int32(b.Y + sh)}
+	} else {
+		if err := d.ensureProcessor(sw, sh, w, h, dxgiFormatNV12); err != nil {
+			return false, err
+		}
+		if err := d.ensureTextures((sw+1)&^1, (sh+1)&^1); err != nil {
+			return false, err
+		}
+
+		if upload || !d.loaded {
+			if err := d.upload(f, luma); err != nil {
+				return false, err
+			}
+		}
+
+		input = d.inView
 	}
 
 	if d.outView == nil {
@@ -453,7 +608,6 @@ func (d *d3dVideo) show(hwnd win.HWND, w, h int, f *Frame, bg [4]float32, luma [
 	r := fitImage(w, h, 0, dw, dh)
 	proc := uintptr(unsafe.Pointer(d.proc))
 	full := win.RECT{Right: int32(w), Bottom: int32(h)}
-	src := win.RECT{Right: int32(sw), Bottom: int32(sh)}
 	dst := win.RECT{Left: int32(r.Min.X), Top: int32(r.Min.Y), Right: int32(r.Max.X), Bottom: int32(r.Max.Y)}
 
 	d.vctx.call(vtVPSetOutputTargetRect, proc, 1, uintptr(unsafe.Pointer(&full)))
@@ -464,7 +618,7 @@ func (d *d3dVideo) show(hwnd win.HWND, w, h int, f *Frame, bg [4]float32, luma [
 	d.vctx.call(vtVPSetStreamDestRect, proc, 0, 1, uintptr(unsafe.Pointer(&dst)))
 	d.setColor(f)
 
-	stream := d3dVPStream{enable: 1, inputSurface: d.inView}
+	stream := d3dVPStream{enable: 1, inputSurface: input}
 	if hr := d.vctx.call(vtVPBlt, proc, uintptr(unsafe.Pointer(d.outView)), 0, 1, uintptr(unsafe.Pointer(&stream))); failed(hr) {
 		return false, fmt.Errorf("cannot blit frame: 0x%08x", uint32(hr))
 	}

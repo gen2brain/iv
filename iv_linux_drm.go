@@ -126,6 +126,16 @@ func newDRM(opts Options) (*viewDRM, error) {
 		return v, fmt.Errorf("cannot open card: %w", err)
 	}
 
+	for i := 1; opts.Device == 0 && i < 16 && !drm.HasDumbBuffer(v.dev); i++ {
+		dev, err := drm.OpenCard(i)
+		if err != nil {
+			break
+		}
+
+		v.dev.Close()
+		v.dev = dev
+	}
+
 	if !drm.HasDumbBuffer(v.dev) {
 		return v, fmt.Errorf("drm device does not support dumb buffers")
 	}
@@ -137,6 +147,10 @@ func newDRM(opts Options) (*viewDRM, error) {
 	err = v.msInit()
 	if err != nil {
 		return v, err
+	}
+
+	if len(v.msets) == 0 {
+		return v, fmt.Errorf("no connected display")
 	}
 
 	v.planeInit()
@@ -263,7 +277,10 @@ func (v *viewDRM) FramePath() string {
 	var paths []string
 	for _, ms := range v.msets {
 		p := "CPU"
-		if ms.plane != nil && ms.plane.on {
+		switch {
+		case ms.plane != nil && ms.plane.on && ms.plane.direct:
+			p = "DRM plane direct"
+		case ms.plane != nil && ms.plane.on:
 			p = "DRM plane"
 		}
 		if !slices.Contains(paths, p) {
@@ -546,6 +563,10 @@ func (v *viewDRM) render(ms *mset, src image.Image) {
 		return
 	}
 	v.hidePlane(ms)
+
+	if err := loadImage(src); err != nil {
+		return
+	}
 
 	fillAround(ms.back, w, h, r, v.bgPixel())
 	blitImage(ms.back, w, r, src, true, &v.video)
@@ -936,6 +957,7 @@ func (v *viewDRM) fbDestroy(ms *mset) error {
 		for i := range ms.plane.fbs {
 			v.freeYUV(&ms.plane.fbs[i])
 		}
+		v.freeImports(ms.plane)
 	}
 
 	for _, fb := range ms.fbs {
@@ -1271,6 +1293,19 @@ const (
 	drmModeAtomicNonblock       = 0x0200
 	drmPlaneTypeOverlay         = 0
 	drmFormatNV12               = 0x3231564e
+	drmFormatP010               = 0x30313050
+	drmFormatP030               = 0x30333050
+	drmModeFBModifiers          = 2
+)
+
+type drmGemClose struct {
+	handle uint32
+	_      uint32
+}
+
+var (
+	ioctlPrimeFDToHandle = ioctl.NewCode(ioctl.Write|ioctl.Read, uint16(unsafe.Sizeof(drmPrimeHandle{})), drm.IOCTLBase, 0x2E)
+	ioctlGemClose        = ioctl.NewCode(ioctl.Write, uint16(unsafe.Sizeof(drmGemClose{})), drm.IOCTLBase, 0x09)
 )
 
 // drmPlane is an overlay plane that scans out NV12 frames, scaled and converted by the display engine.
@@ -1288,6 +1323,27 @@ type drmPlane struct {
 	title    string
 	rejected map[planeKey]bool
 	halved   map[planeKey]bool
+	noDirect map[planeKey]bool
+	noScale  map[planeKey]bool
+	direct   bool
+
+	imports    map[*Buffer]*planeImport
+	noImport   bool
+	shown, old *planeImport
+}
+
+// planeImport is a frame's own memory as a framebuffer, held while it is on the plane or until the flip that replaces it.
+type planeImport struct {
+	fb      uint32
+	handles []uint32
+	unref   func()
+}
+
+func (i *planeImport) drop() {
+	if u := i.unref; u != nil {
+		i.unref = nil
+		u()
+	}
 }
 
 type planeKey struct {
@@ -1373,7 +1429,7 @@ func (v *viewDRM) overlayPlane(id uint32, crtcIndex int) *drmPlane {
 	}
 
 	props, values := v.objectProps(id, drmModeObjectPlane)
-	p := &drmPlane{id: id, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}, halved: map[planeKey]bool{}}
+	p := &drmPlane{id: id, props: map[string]uint32{}, enc: map[int]uint64{}, rejected: map[planeKey]bool{}, halved: map[planeKey]bool{}, noDirect: map[planeKey]bool{}, noScale: map[planeKey]bool{}}
 
 	isOverlay := false
 	for i, pid := range props {
@@ -1479,6 +1535,13 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 		return false
 	}
 
+	imported := f.Buffer != nil && f.OSD == nil && !p.noImport
+	direct := imported && f.Buffer.Format == drmFormatNV12
+	scale := imported && f.Scale != nil
+	if !direct && !scale && f.load() != nil {
+		return false
+	}
+
 	m := f.Matrix
 	if m != 709 && m != 2020 {
 		m = 601
@@ -1509,6 +1572,36 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 
 	v.waitFlip(ms)
 
+	if direct && !p.noDirect[key] {
+		ok, err := v.commitImport(ms, f, r, enc)
+		switch {
+		case ok:
+			ms.flipping = true
+			p.on, p.direct = true, true
+
+			return true
+		case errors.Is(err, unix.ERANGE):
+			p.noDirect[key] = true
+		case err != nil:
+			p.noImport = true
+		}
+	}
+
+	if scale && (!direct || p.noDirect[key]) && !p.noScale[key] {
+		if v.commitScaled(ms, f, r, enc) {
+			ms.flipping = true
+			p.on, p.direct = true, true
+
+			return true
+		}
+
+		p.noScale[key] = true
+	}
+
+	if (direct || scale) && f.load() != nil {
+		return false
+	}
+
 	half := p.halved[key]
 	for {
 		err := v.commitPlane(ms, f, r, enc, half)
@@ -1524,10 +1617,164 @@ func (v *viewDRM) renderPlane(ms *mset, f *Frame, r image.Rectangle) bool {
 	}
 
 	ms.flipping = true
-	p.on = true
+	p.on, p.direct = true, false
 	p.next = 1 - p.next
+	p.flipTo(nil)
 
 	return true
+}
+
+// flipTo records what the plane shows from the next flip on: the frame shown before that is free once the flip it replaced has completed.
+func (p *drmPlane) flipTo(i *planeImport) {
+	if p.old != nil && p.old != p.shown && p.old != i {
+		p.old.drop()
+	}
+
+	p.old, p.shown = p.shown, i
+}
+
+// commitScaled shows f scaled by its caller to the destination size.
+func (v *viewDRM) commitScaled(ms *mset, f *Frame, r image.Rectangle, enc uint64) bool {
+	w, h := r.Dx()&^1, r.Dy()&^1
+	if w == 0 || h == 0 {
+		return false
+	}
+
+	b, err := f.Scale(w, h)
+	if err != nil || b == nil || b.Format != drmFormatNV12 {
+		return false
+	}
+
+	g := *f
+	g.Buffer = b
+	g.YCbCr = &image.YCbCr{Rect: image.Rect(0, 0, w, h), SubsampleRatio: f.SubsampleRatio}
+
+	ok, _ := v.commitImport(ms, &g, r, enc)
+
+	return ok
+}
+
+// commitImport shows the memory of f on the plane; false with a nil error means the plane did not take this one frame.
+func (v *viewDRM) commitImport(ms *mset, f *Frame, r image.Rectangle, enc uint64) (bool, error) {
+	p := ms.plane
+
+	i, err := v.importFB(p, f.Buffer)
+	if err != nil {
+		return false, err
+	}
+
+	b := f.Buffer
+	props := []uint32{p.props["FB_ID"], p.props["CRTC_ID"],
+		p.props["SRC_X"], p.props["SRC_Y"], p.props["SRC_W"], p.props["SRC_H"],
+		p.props["CRTC_X"], p.props["CRTC_Y"], p.props["CRTC_W"], p.props["CRTC_H"]}
+	values := []uint64{uint64(i.fb), uint64(ms.mode.Crtc),
+		uint64(b.X) << 16, uint64(b.Y) << 16, uint64(f.Rect.Dx()) << 16, uint64(f.Rect.Dy()) << 16,
+		uint64(int64(r.Min.X)), uint64(int64(r.Min.Y)), uint64(r.Dx()), uint64(r.Dy())}
+	if id := p.props["COLOR_ENCODING"]; id != 0 && len(p.enc) > 0 {
+		props, values = append(props, id), append(values, enc)
+	}
+	if id := p.props["COLOR_RANGE"]; id != 0 && p.hasCS {
+		rv := p.rng[0]
+		if f.FullRange {
+			rv = p.rng[1]
+		}
+		props, values = append(props, id), append(values, rv)
+	}
+
+	if err := v.atomicPlane(p.id, props, values, drmModeAtomicNonblock|drmModePageFlipEvent, uint64(ms.mode.Crtc)); err != nil {
+		if errors.Is(err, unix.ERANGE) {
+			return false, err
+		}
+
+		return false, nil
+	}
+
+	if i.unref == nil {
+		i.unref = func() {}
+		if f.Ref != nil && f.Unref != nil {
+			f.Ref()
+			i.unref = f.Unref
+		}
+	}
+
+	p.flipTo(i)
+
+	return true, nil
+}
+
+// importFB turns the memory of b into a framebuffer, once.
+func (v *viewDRM) importFB(p *drmPlane, b *Buffer) (*planeImport, error) {
+	if i := p.imports[b]; i != nil {
+		return i, nil
+	}
+
+	if len(b.Planes) != 2 {
+		return nil, errors.New("not two planes")
+	}
+
+	cmd := drmModeFBCmd2{width: uint32(b.Width), height: uint32(b.Height), pixelFormat: b.Format, flags: drmModeFBModifiers}
+	i := &planeImport{}
+
+	handles := map[int]uint32{}
+	for k, pl := range b.Planes {
+		h, ok := handles[pl.FD]
+		if !ok {
+			ph := drmPrimeHandle{fd: int32(pl.FD)}
+			if err := ioctl.Do(v.dev.Fd(), uintptr(ioctlPrimeFDToHandle), uintptr(unsafe.Pointer(&ph))); err != nil {
+				v.closeHandles(i.handles)
+				return nil, err
+			}
+			h, handles[pl.FD] = ph.handle, ph.handle
+			i.handles = append(i.handles, h)
+		}
+
+		cmd.handles[k], cmd.pitches[k], cmd.offsets[k], cmd.modifier[k] = h, uint32(pl.Pitch), uint32(pl.Offset), b.Modifier
+	}
+
+	if err := ioctl.Do(v.dev.Fd(), uintptr(ioctlModeAddFB2), uintptr(unsafe.Pointer(&cmd))); err != nil {
+		v.closeHandles(i.handles)
+		return nil, err
+	}
+
+	i.fb = cmd.fbID
+
+	if p.imports == nil {
+		p.imports = map[*Buffer]*planeImport{}
+	}
+
+	if len(p.imports) >= maxImports {
+		for k, o := range p.imports {
+			if o != p.shown && o != p.old {
+				v.freeImport(o)
+				delete(p.imports, k)
+			}
+		}
+	}
+
+	p.imports[b] = i
+
+	return i, nil
+}
+
+func (v *viewDRM) closeHandles(handles []uint32) {
+	for _, h := range handles {
+		c := drmGemClose{handle: h}
+		_ = ioctl.Do(v.dev.Fd(), uintptr(ioctlGemClose), uintptr(unsafe.Pointer(&c)))
+	}
+}
+
+func (v *viewDRM) freeImport(i *planeImport) {
+	_ = mode.RmFB(v.dev, i.fb)
+	v.closeHandles(i.handles)
+	i.drop()
+}
+
+func (v *viewDRM) freeImports(p *drmPlane) {
+	for _, i := range p.imports {
+		v.freeImport(i)
+	}
+
+	p.imports, p.shown, p.old = nil, nil, nil
 }
 
 // commitPlane uploads f, halved in each direction when half is set, and flips the plane to it scaled to r.
@@ -1586,6 +1833,8 @@ func (v *viewDRM) hidePlane(ms *mset) {
 	v.waitFlip(ms)
 	_ = v.atomicPlane(p.id, []uint32{p.props["FB_ID"], p.props["CRTC_ID"]}, []uint64{0, 0}, 0, 0)
 	p.on = false
+	p.flipTo(nil)
+	p.flipTo(nil)
 }
 
 func (v *viewDRM) atomicPlane(id uint32, props []uint32, values []uint64, flags uint32, user uint64) error {

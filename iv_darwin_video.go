@@ -57,6 +57,7 @@ var (
 
 	cvPoolCreate, cvPoolCreateBuffer, cvPoolRelease, cvLockBase, cvUnlockBase     uintptr
 	cvPlaneBase, cvPlanePitch, cvPlaneHeight, cvSetAttachment                     uintptr
+	cvWidth, cvHeight, cvExtended                                                 uintptr
 	cmFormatForImage, cmSampleForImage, cmSampleAttachment                        uintptr
 	cfArrayValue, cfDictCreate, cfDictSet, cfNumberCreate, cfRelease, cgColorSRGB uintptr
 	clsDisplayLayer                                                               uintptr
@@ -101,6 +102,9 @@ func loadAV() {
 		{cv, "CVPixelBufferGetBaseAddressOfPlane", &cvPlaneBase, false},
 		{cv, "CVPixelBufferGetBytesPerRowOfPlane", &cvPlanePitch, false},
 		{cv, "CVPixelBufferGetHeightOfPlane", &cvPlaneHeight, false},
+		{cv, "CVPixelBufferGetWidth", &cvWidth, false},
+		{cv, "CVPixelBufferGetHeight", &cvHeight, false},
+		{cv, "CVPixelBufferGetExtendedPixels", &cvExtended, false},
 		{cv, "CVBufferSetAttachment", &cvSetAttachment, false},
 		{cm, "CMVideoFormatDescriptionCreateForImageBuffer", &cmFormatForImage, false},
 		{cm, "CMSampleBufferCreateReadyWithImageBuffer", &cmSampleForImage, false},
@@ -157,7 +161,7 @@ type avVideo struct {
 	poolW       int
 	poolH       int
 	poolFormat  uint32
-	on          bool
+	on, direct  bool
 	broken      bool
 }
 
@@ -293,6 +297,23 @@ func (a *avVideo) show(f *Frame, luma []byte) error {
 	copyNV12Planes(dy, ypitch, duv, uvpitch, w, h, f.YCbCr, f.OSD, luma)
 	call(cvUnlockBase, buf, 0)
 
+	a.direct = false
+
+	return a.enqueue(f, buf, w, h, 0, 0)
+}
+
+// showBuffer enqueues the pixel buffer of f.Buffer itself.
+func (a *avVideo) showBuffer(f *Frame) error {
+	b := f.Buffer
+	a.direct = true
+
+	var e [4]uintptr
+	call(cvExtended, b.Image, uintptr(unsafe.Pointer(&e[0])), uintptr(unsafe.Pointer(&e[1])), uintptr(unsafe.Pointer(&e[2])), uintptr(unsafe.Pointer(&e[3])))
+
+	return a.enqueue(f, b.Image, int(call(cvWidth, b.Image)), int(call(cvHeight, b.Image)), b.X-int(e[0]), b.Y-int(e[2]))
+}
+
+func (a *avVideo) enqueue(f *Frame, buf uintptr, w, h, x, y int) error {
 	matrix := kMatrix601
 	switch f.Matrix {
 	case 709:
@@ -308,7 +329,7 @@ func (a *avVideo) show(f *Frame, luma []byte) error {
 	call(cvSetAttachment, buf, kAspect, aspect, cvAttachmentShouldPropagate)
 	call(cfRelease, aspect)
 	aperture := numberDict([]uintptr{kApertureW, kApertureH, kApertureX, kApertureY},
-		[]float64{float64(sw), float64(sh), -float64(w-sw) / 2, -float64(h-sh) / 2})
+		[]float64{float64(sw), float64(sh), float64(2*x+sw-w) / 2, float64(2*y+sh-h) / 2})
 	call(cvSetAttachment, buf, kAperture, aperture, cvAttachmentShouldPropagate)
 	call(cfRelease, aperture)
 

@@ -669,6 +669,9 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 
 // FramePath names how the last frame was shown, empty when the last image shown was not a frame.
 func (v *View) FramePath() string {
+	if v.av.on && v.av.direct {
+		return "AVSampleBufferDisplayLayer direct"
+	}
 	if v.av.on {
 		return "AVSampleBufferDisplayLayer"
 	}
@@ -686,6 +689,19 @@ func (v *View) setImage(img image.Image) {
 func (v *View) showImage(img image.Image) {
 	pool := call(fnobjc_autoreleasePoolPush)
 	defer func() { call(fnobjc_autoreleasePoolPop, pool) }()
+
+	if f, ok := img.(*Frame); ok && f.Buffer != nil && f.Buffer.Image != 0 && f.OSD == nil && f.YCbCr != nil && len(f.YCbCr.Y) == 0 && !f.rgbCoded() && !f.Rect.Empty() && v.av.open(v.imageView, v.bg) {
+		if v.av.showBuffer(f) == nil {
+			send(v.imageView, selSetImage, 0)
+			return
+		}
+	}
+
+	if err := loadImage(img); err != nil {
+		v.av.hide()
+		send(v.imageView, selSetImage, 0)
+		return
+	}
 
 	if f, ok := img.(*Frame); ok && v.av.usable(f) && v.av.open(v.imageView, v.bg) {
 		if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {

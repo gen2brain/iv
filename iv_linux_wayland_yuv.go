@@ -23,6 +23,7 @@ const (
 	yuvNone = iota
 	yuvShm
 	yuvDmabuf
+	yuvImport
 )
 
 const (
@@ -54,6 +55,7 @@ type wlYUV struct {
 	shm      bool
 	dmabuf   zwp.LinuxDmabufV1
 	linear   bool
+	layouts  map[yuvLayout]bool
 	mainDev  uint64
 	crm      wp.ColorRepresentationManagerV1
 	hasCRM   bool
@@ -65,6 +67,177 @@ type wlYUV struct {
 
 	pool   dmaPool
 	failed bool
+
+	imports  map[*Buffer]*importedBuf
+	current  *importedBuf
+	proven   map[yuvLayout]bool
+	rejected map[yuvLayout]bool
+	trying   bool
+}
+
+// yuvLayout is a DRM format and its modifier.
+type yuvLayout struct {
+	format   uint32
+	modifier uint64
+}
+
+func (b *Buffer) layout() yuvLayout { return yuvLayout{b.Format, b.Modifier} }
+
+// importedBuf is a frame's own memory known to the compositor, held while it is current or the compositor uses it.
+type importedBuf struct {
+	wl    wl.Buffer
+	ready bool
+	busy  bool
+	unref func()
+}
+
+const maxImports = 80
+
+func (b *importedBuf) hold(f *Frame) {
+	if b.unref != nil {
+		return
+	}
+
+	b.unref = func() {}
+	if f.Ref != nil && f.Unref != nil {
+		f.Ref()
+		b.unref = f.Unref
+	}
+}
+
+func (b *importedBuf) drop() {
+	if u := b.unref; u != nil {
+		b.unref = nil
+		u()
+	}
+}
+
+func (y *wlYUV) setCurrent(b *importedBuf) {
+	old := y.current
+	y.current = b
+
+	if old != nil && old != b && !old.busy {
+		old.drop()
+	}
+}
+
+func (y *wlYUV) released(b *importedBuf) {
+	b.busy = false
+
+	if y.current != b {
+		b.drop()
+	}
+}
+
+// importable reports whether the compositor takes the memory of f as it is.
+func (y *wlYUV) importable(f *Frame) bool {
+	b := f.Buffer
+
+	return b != nil && !y.rejected[b.layout()] && y.hasCRM && !f.rgbCoded() && len(b.Planes) == 2 &&
+		y.layouts[b.layout()] && y.matrices[colorKey(f)]
+}
+
+// imported returns the compositor's buffer for the memory of f, nil while it is not known to be accepted.
+func (y *wlYUV) imported(f *Frame) *importedBuf {
+	if b := y.imports[f.Buffer]; b != nil {
+		if b.ready {
+			return b
+		}
+
+		return nil
+	}
+
+	if y.trying {
+		return nil
+	}
+
+	y.evict()
+
+	if y.imports == nil {
+		y.imports = map[*Buffer]*importedBuf{}
+	}
+
+	if y.proven == nil {
+		y.proven, y.rejected = map[yuvLayout]bool{}, map[yuvLayout]bool{}
+	}
+
+	b := &importedBuf{}
+	buf := f.Buffer
+	y.imports[buf] = b
+
+	params := y.dmabuf.CreateParams()
+	for i, p := range buf.Planes {
+		params.Add(p.FD, uint32(i), uint32(p.Offset), uint32(p.Pitch), uint32(buf.Modifier>>32), uint32(buf.Modifier))
+	}
+
+	listen := func() {
+		b.ready = true
+		b.wl.SetListener(wl.BufferListener{
+			Release: func(_ any, _ wl.Buffer) error {
+				y.released(b)
+				return nil
+			},
+		}, nil)
+	}
+
+	if y.proven[buf.layout()] {
+		b.wl = params.CreateImmed(int32(buf.Width), int32(buf.Height), buf.Format, 0)
+		params.Destroy()
+		listen()
+
+		return b
+	}
+
+	y.trying = true
+
+	params.SetListener(zwp.LinuxBufferParamsV1Listener{
+		Created: func(_ any, _ zwp.LinuxBufferParamsV1, w wl.Buffer) error {
+			params.Destroy()
+			y.trying = false
+			y.proven[buf.layout()] = true
+			if y.imports[buf] != b {
+				w.Destroy()
+				return nil
+			}
+			b.wl = w
+			listen()
+			return nil
+		},
+		Failed: func(_ any, _ zwp.LinuxBufferParamsV1) error {
+			params.Destroy()
+			y.trying = false
+			y.rejected[buf.layout()] = true
+			return nil
+		},
+	}, nil)
+	params.Create(int32(buf.Width), int32(buf.Height), buf.Format, 0)
+
+	return nil
+}
+
+func (y *wlYUV) evict() {
+	if len(y.imports) < maxImports {
+		return
+	}
+
+	for k, b := range y.imports {
+		if b.ready && !b.busy && b != y.current {
+			b.wl.Destroy()
+			delete(y.imports, k)
+		}
+	}
+}
+
+func (y *wlYUV) closeImports() {
+	for _, b := range y.imports {
+		if b.ready {
+			b.wl.Destroy()
+		}
+
+		b.drop()
+	}
+
+	y.imports, y.current = nil, nil
 }
 
 type dmaBuf struct {
@@ -93,6 +266,8 @@ func (y *wlYUV) bindDmabuf(d *wl.Display, reg wl.Registry, name, version uint32)
 
 	y.dmabuf = zwp.LinuxDmabufV1(reg.Bind(name, &zwp.LinuxDmabufV1Interface, 4))
 
+	y.layouts = map[yuvLayout]bool{}
+
 	var table []byte
 	fb := y.dmabuf.GetDefaultFeedback()
 	fb.SetListener(zwp.LinuxDmabufFeedbackV1Listener{
@@ -108,9 +283,10 @@ func (y *wlYUV) bindDmabuf(d *wl.Display, reg wl.Registry, name, version uint32)
 			return nil
 		},
 		TrancheFormats: func(_ any, _ zwp.LinuxDmabufFeedbackV1, idx []byte) error {
-			if feedbackHasLinearNV12(table, idx) {
-				y.linear = true
+			for _, l := range feedbackYUV(table, idx) {
+				y.layouts[l] = true
 			}
+			y.linear = y.layouts[yuvLayout{drmFormatNV12, 0}]
 			return nil
 		},
 		TrancheTargetDevice: func(_ any, _ zwp.LinuxDmabufFeedbackV1, _ []byte) error { return nil },
@@ -126,16 +302,22 @@ func (y *wlYUV) bindDmabuf(d *wl.Display, reg wl.Registry, name, version uint32)
 	}
 }
 
-// feedbackHasLinearNV12 reports whether a tranche's indices into the format table name NV12 with the linear modifier.
-func feedbackHasLinearNV12(table, idx []byte) bool {
+// feedbackYUV returns the layouts of NV12, P010 and P030 a tranche's indices into the format table name.
+func feedbackYUV(table, idx []byte) []yuvLayout {
+	var out []yuvLayout
+
 	for i := 0; i+2 <= len(idx); i += 2 {
 		j := int(binary.NativeEndian.Uint16(idx[i:])) * 16
-		if j+16 <= len(table) && binary.NativeEndian.Uint32(table[j:]) == drmFormatNV12 && binary.NativeEndian.Uint64(table[j+8:]) == 0 {
-			return true
+		if j+16 > len(table) {
+			continue
+		}
+
+		if f := binary.NativeEndian.Uint32(table[j:]); f == drmFormatNV12 || f == drmFormatP010 || f == drmFormatP030 {
+			out = append(out, yuvLayout{f, binary.NativeEndian.Uint64(table[j+8:])})
 		}
 	}
 
-	return false
+	return out
 }
 
 func (y *wlYUV) bindColorRepresentation(reg wl.Registry, name uint32) {
@@ -204,6 +386,7 @@ func (y *wlYUV) tag(s wl.Surface, f *Frame) {
 
 func (y *wlYUV) close() {
 	y.untag()
+	y.closeImports()
 	y.pool.close()
 	if y.dmabuf != (zwp.LinuxDmabufV1{}) {
 		y.dmabuf.Destroy()

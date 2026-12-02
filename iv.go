@@ -15,6 +15,7 @@ package iv
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -97,6 +98,60 @@ type Frame struct {
 	Width, Height int
 	// OSD brightens luma under its alpha, in picture coordinates.
 	OSD *image.Alpha
+
+	// Buffer holds the picture instead of the planes when it is set, Rect is the size to show.
+	Buffer *Buffer
+	// Load fills in the planes for a backend that cannot show Buffer.
+	Load func() error
+	// Scale returns the picture as an NV12 Buffer of the given size, for a backend that cannot scale Buffer itself.
+	Scale func(width, height int) (*Buffer, error)
+	// Ref and Unref keep Buffer from being reused, they are called while the display needs it.
+	Ref, Unref func()
+}
+
+// BufferPlane is one plane of a Buffer.
+type BufferPlane struct {
+	FD            int
+	Offset, Pitch int
+}
+
+// Buffer is a picture in GPU memory, dma-buf planes on Linux or a CVPixelBuffer on macOS; a Buffer is the same memory each time it is used.
+type Buffer struct {
+	// Format is the DRM format code and Modifier the layout of the memory.
+	Format   uint32
+	Modifier uint64
+
+	Width, Height int
+	Planes        []BufferPlane
+
+	// X and Y are the offset of the picture to show.
+	X, Y int
+
+	// Image is the CVPixelBufferRef on macOS.
+	Image uintptr
+	// Texture is the ID3D11Texture2D array on Windows and Index the slice that holds the picture.
+	Texture uintptr
+	Index   int
+}
+
+func (f *Frame) load() error {
+	if f.Buffer == nil || len(f.YCbCr.Y) > 0 {
+		return nil
+	}
+
+	if f.Load == nil {
+		return errors.New("cannot load frame")
+	}
+
+	return f.Load()
+}
+
+func loadImage(img image.Image) error {
+	if f, ok := img.(*Frame); ok && f.YCbCr != nil {
+		return f.load()
+	}
+
+	return nil
 }
 
 func (f *Frame) rgbCoded() bool {

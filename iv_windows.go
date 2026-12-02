@@ -231,15 +231,25 @@ func (v *View) pump() {
 
 // paintFrame shows a frame through Direct3D when the device can take it, else releases the swap chain for GDI; it reports whether it showed one and waited for a vblank.
 func (v *View) paintFrame(img image.Image, sync bool) (bool, bool) {
-	if f, ok := img.(*Frame); ok && v.d3d.usable(f) {
+	f, ok := img.(*Frame)
+	if ok && !v.d3d.direct(f) && loadImage(f) != nil {
+		ok = false
+	}
+
+	if ok && v.d3d.usable(f) {
 		if f.OSD != nil && len(v.video.luma) < f.Rect.Dx() {
 			v.video.luma = make([]byte, f.Rect.Dx())
 		}
 
 		w, h := v.clientSize()
 		waited, err := v.d3d.show(v.hwnd, w, h, f, v.bgColor, v.video.luma, true, sync)
+		if err != nil && len(f.YCbCr.Y) == 0 && loadImage(f) == nil {
+			v.d3d.noDirect = true
+			waited, err = v.d3d.show(v.hwnd, w, h, f, v.bgColor, v.video.luma, true, sync)
+		}
+
 		if err == nil {
-			v.d3dFrame = f
+			v.hold(f)
 
 			return true, waited
 		}
@@ -248,9 +258,27 @@ func (v *View) paintFrame(img image.Image, sync bool) (bool, bool) {
 	}
 
 	v.d3d.stop()
-	v.d3dFrame = nil
+	v.hold(nil)
 
 	return false, false
+}
+
+// hold keeps f for repainting, with a reference on its buffer, and lets go of the frame held before.
+func (v *View) hold(f *Frame) {
+	if f == v.d3dFrame {
+		return
+	}
+
+	if f != nil && f.Ref != nil {
+		f.Ref()
+	}
+
+	old := v.d3dFrame
+	v.d3dFrame = f
+
+	if old != nil && old.Unref != nil {
+		old.Unref()
+	}
 }
 
 func (v *View) clientSize() (int, int) {
@@ -268,6 +296,8 @@ func (v *View) PresentFrame(ctx context.Context, f *Frame) error {
 // FramePath names how the last frame was shown, empty when the last image shown was not a frame.
 func (v *View) FramePath() string {
 	switch {
+	case v.d3d.active() && v.d3dFrame != nil && v.d3dFrame.Buffer != nil && v.d3dFrame.Buffer.Texture != 0 && len(v.d3dFrame.YCbCr.Y) == 0:
+		return "Direct3D 11 direct"
 	case v.d3d.active() && v.d3dFrame != nil:
 		return "Direct3D 11"
 	case v.dispWidth > 0:
@@ -278,6 +308,10 @@ func (v *View) FramePath() string {
 }
 
 func (v *View) paint(img image.Image) error {
+	if err := loadImage(img); err != nil {
+		return err
+	}
+
 	v.dispWidth, v.dispHeight = 0, 0
 	if f, ok := img.(*Frame); ok {
 		v.dispWidth, v.dispHeight = f.displaySize()
@@ -419,6 +453,7 @@ func (v *View) Close() error {
 		return nil
 	}
 
+	v.hold(nil)
 	v.d3d.free()
 	v.freeBackBuffer()
 	if v.srcDC != 0 {
@@ -675,11 +710,17 @@ func (v *View) wndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintpt
 			win.EndPaint(v.hwnd, &ps)
 
 			w, h := v.clientSize()
-			if _, err := v.d3d.show(v.hwnd, w, h, v.d3dFrame, v.bgColor, v.video.luma, false, false); err != nil {
+			_, err := v.d3d.show(v.hwnd, w, h, v.d3dFrame, v.bgColor, v.video.luma, false, false)
+			if f := v.d3dFrame; err != nil && len(f.YCbCr.Y) == 0 && loadImage(f) == nil {
+				v.d3d.noDirect = true
+				_, err = v.d3d.show(v.hwnd, w, h, f, v.bgColor, v.video.luma, true, false)
+			}
+
+			if err != nil {
 				f := v.d3dFrame
 				v.d3d.fail()
-				v.d3dFrame = nil
 				_ = v.paint(f)
+				v.hold(nil)
 			}
 
 			return 0

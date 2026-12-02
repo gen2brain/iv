@@ -96,7 +96,10 @@ type viewWayland struct {
 	vMode         int
 	yuv           wlYUV
 	vRect         image.Rectangle
-	fresh         bool
+
+	osd osdSurface
+
+	fresh bool
 
 	bg        color.RGBA
 	textColor color.RGBA
@@ -338,6 +341,16 @@ func (v *viewWayland) FramePath() string {
 			return "wl_shm NV12"
 		case yuvDmabuf:
 			return "dmabuf NV12"
+		case yuvImport:
+			if f, ok := v.image.(*Frame); ok && f.Buffer != nil {
+				switch f.Buffer.Format {
+				case drmFormatP010:
+					return "dmabuf P010 direct"
+				case drmFormatP030:
+					return "dmabuf P030 direct"
+				}
+			}
+			return "dmabuf NV12 direct"
 		}
 		return "wp_viewporter"
 	}
@@ -427,6 +440,9 @@ func (v *viewWayland) render() error {
 			return err
 		}
 	} else {
+		if err := loadImage(v.image); err != nil {
+			return err
+		}
 		v.hideVideo()
 	}
 
@@ -485,6 +501,18 @@ func (v *viewWayland) renderVideo(f *Frame, r image.Rectangle) error {
 		v.vport = v.viewporter.GetViewport(v.vsurf)
 		v.hasVSurf = true
 	}
+
+	if v.yuv.importable(f) {
+		if b := v.yuv.imported(f); b != nil {
+			return v.showImport(b, f, r)
+		}
+	}
+
+	if err := f.load(); err != nil {
+		return err
+	}
+
+	v.osd.hide()
 
 	v.vMode = v.yuv.mode(f)
 	if v.vMode == yuvDmabuf {
@@ -549,8 +577,141 @@ func (v *viewWayland) renderVideo(f *Frame, r image.Rectangle) error {
 	v.requestFrame(v.vsurf)
 	v.vsurf.Commit()
 	v.vShown = true
+	v.yuv.setCurrent(nil)
 
 	return nil
+}
+
+// showImport puts the memory of f into the video subsurface.
+func (v *viewWayland) showImport(b *importedBuf, f *Frame, r image.Rectangle) error {
+	v.vMode = yuvImport
+	v.yuv.tag(v.vsurf, f)
+
+	v.vsub.SetPosition(int32(r.Min.X), int32(r.Min.Y))
+	v.vport.SetSource(float64(f.Buffer.X), float64(f.Buffer.Y), float64(f.Rect.Dx()), float64(f.Rect.Dy()))
+	v.vport.SetDestination(int32(r.Dx()), int32(r.Dy()))
+
+	if v.yuv.current != b {
+		b.hold(f)
+		b.busy = true
+
+		v.vsurf.Attach(b.wl, 0, 0)
+		v.vsurf.DamageBuffer(0, 0, int32(f.Buffer.Width), int32(f.Buffer.Height))
+	}
+
+	v.requestFrame(v.vsurf)
+	v.vsurf.Commit()
+	v.vShown = true
+	v.yuv.setCurrent(b)
+
+	return v.osd.show(v, f, r)
+}
+
+// osdSurface shows the OSD over a frame that is not copied.
+type osdSurface struct {
+	pool  shmPool
+	surf  wl.Surface
+	sub   wl.Subsurface
+	port  wp.Viewport
+	have  bool
+	shown bool
+	last  *image.Alpha
+	rect  image.Rectangle
+}
+
+func (o *osdSurface) show(v *viewWayland, f *Frame, r image.Rectangle) error {
+	m := f.OSD
+	if m == nil || m.Rect.Empty() || f.Rect.Empty() {
+		o.hide()
+
+		return nil
+	}
+
+	if !o.have {
+		o.surf = v.compositor.CreateSurface()
+		o.sub = v.subcomp.GetSubsurface(o.surf, v.surface)
+		region := v.compositor.CreateRegion()
+		o.surf.SetInputRegion(region)
+		region.Destroy()
+		o.port = v.viewporter.GetViewport(o.surf)
+		o.have = true
+	}
+
+	dst := osdRect(m.Rect, f.Rect, r)
+	if dst.Empty() {
+		o.hide()
+
+		return nil
+	}
+
+	if o.shown && o.last == m && o.rect == dst {
+		return nil
+	}
+
+	w, h := m.Rect.Dx(), m.Rect.Dy()
+	if err := o.pool.ensure(v.shm, w, h, wl.ShmFormatArgb8888); err != nil {
+		return err
+	}
+
+	b := o.pool.acquire()
+	if b == nil {
+		return nil
+	}
+
+	osdPixels(b.data, m)
+	b.busy = true
+
+	o.sub.SetPosition(int32(dst.Min.X), int32(dst.Min.Y))
+	o.port.SetDestination(int32(dst.Dx()), int32(dst.Dy()))
+	o.surf.Attach(b.wl, 0, 0)
+	o.surf.DamageBuffer(0, 0, int32(w), int32(h))
+	o.surf.Commit()
+	o.shown, o.last, o.rect = true, m, dst
+
+	return nil
+}
+
+func (o *osdSurface) hide() {
+	if !o.shown {
+		return
+	}
+
+	o.surf.Attach(wl.Buffer{}, 0, 0)
+	o.surf.Commit()
+	o.shown, o.last = false, nil
+}
+
+func (o *osdSurface) close() {
+	if o.have {
+		o.port.Destroy()
+		o.sub.Destroy()
+		o.surf.Destroy()
+		o.have, o.shown = false, false
+	}
+
+	o.pool.destroy()
+}
+
+// osdRect scales the mask's rectangle in the picture pic to where the picture is shown.
+func osdRect(m, pic, shown image.Rectangle) image.Rectangle {
+	x := func(v int) int { return shown.Min.X + (v-pic.Min.X)*shown.Dx()/pic.Dx() }
+	y := func(v int) int { return shown.Min.Y + (v-pic.Min.Y)*shown.Dy()/pic.Dy() }
+
+	return image.Rect(x(m.Min.X), y(m.Min.Y), x(m.Max.X), y(m.Max.Y)).Intersect(shown)
+}
+
+// osdPixels writes m as premultiplied white.
+func osdPixels(dst []byte, m *image.Alpha) {
+	w, h := m.Rect.Dx(), m.Rect.Dy()
+
+	for y := range h {
+		row := m.Pix[y*m.Stride:][:w]
+		out := dst[y*w*4:][:w*4]
+
+		for x, a := range row {
+			out[4*x], out[4*x+1], out[4*x+2], out[4*x+3] = a, a, a, a
+		}
+	}
 }
 
 func (v *viewWayland) hideVideo() {
@@ -558,6 +719,8 @@ func (v *viewWayland) hideVideo() {
 		return
 	}
 
+	v.osd.hide()
+	v.yuv.setCurrent(nil)
 	v.vsurf.Attach(wl.Buffer{}, 0, 0)
 	v.vsurf.Commit()
 	v.vShown = false
@@ -1131,6 +1294,7 @@ func (v *viewWayland) Close() error {
 	}
 
 	v.destroyIcon()
+	v.osd.close()
 	v.yuv.close()
 	if v.hasVSurf {
 		v.vport.Destroy()
