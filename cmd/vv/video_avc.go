@@ -42,15 +42,31 @@ func avcFourCC(cc string) bool {
 	return false
 }
 
-func avcSource(f *os.File, t avc.Samples, total time.Duration, threads int) (source, bool, error) {
+func avcSource(f *os.File, t avc.Samples, total time.Duration, o options) (source, bool, error) {
 	v, err := avc.NewVideo(t)
 	if err != nil {
 		return nil, true, err
 	}
 
-	v.Decoder.Threads = threadsFor(threads)
+	v.Decoder.Threads = threadsFor(o.threads)
+	soft := &videoSource{f: f, v: v, total: total}
 
-	return &videoSource{f: f, v: v, total: total}, true, nil
+	if o.hwdec {
+		if s, err := newAccelAVC(t, total, soft, o.direct); err == nil {
+			return s, true, nil
+		}
+
+		s, err := newHWSource(f, t, total, soft)
+		if err == nil {
+			return s, true, nil
+		}
+
+		if !o.quiet {
+			fmt.Fprintf(os.Stderr, "%v, decoding in software\n", err)
+		}
+	}
+
+	return soft, true, nil
 }
 
 type rawSource struct {

@@ -20,6 +20,8 @@ type options struct {
 	matrix  string
 	noAudio bool
 	quiet   bool
+	hwdec   bool
+	direct  *directMode
 }
 
 func main() {
@@ -38,6 +40,7 @@ func main() {
 	flag.BoolVar(&loop, "loop", false, "Play in a loop [VV_LOOP].")
 	flag.BoolVar(&fullscreen, "fullscreen", false, "Start in fullscreen [VV_FULLSCREEN].")
 	flag.BoolVar(&o.noAudio, "noaudio", false, "Play without sound [VV_NOAUDIO].")
+	flag.BoolVar(&o.hwdec, "hwdec", false, "Decode with the hardware where it can [VV_HWDEC].")
 	flag.BoolVar(&o.quiet, "quiet", false, "Do not print the playback status [VV_QUIET].")
 	flag.BoolVar(&benchmark, "bench", false, "Decode and convert as fast as possible, without display [VV_BENCH].")
 
@@ -45,7 +48,7 @@ func main() {
 		color := useColor(os.Stderr)
 
 		stderrf("%s %s [<flags>] file|-\n", colorize(color, colorBold, "Usage:"), appName)
-		order := []string{"threads", "fps", "matrix", "loop", "fullscreen", "noaudio", "quiet", "bench"}
+		order := []string{"threads", "fps", "matrix", "loop", "fullscreen", "noaudio", "hwdec", "quiet", "bench"}
 
 		for _, name := range order {
 			f := flag.Lookup(name)

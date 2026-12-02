@@ -65,6 +65,12 @@ func (f *frames) recycle(b *iv.Frame) {
 		return
 	}
 
+	if b.Unref != nil {
+		b.Unref()
+
+		return
+	}
+
 	select {
 	case f.pool <- b:
 	default:
@@ -156,8 +162,14 @@ func decode(path string, o options, loop bool, out *frames, seeks <-chan seekReq
 			return
 		}
 
-		img := toFrame(out.buffer(), pic, o.matrix)
-		pic.free()
+		var img *iv.Frame
+
+		if pic.direct != nil {
+			img = directFrame(pic, o.matrix, o.direct)
+		} else {
+			img = toFrame(out.buffer(), pic, o.matrix)
+			pic.free()
+		}
 
 		st.decoded(time.Since(start))
 
@@ -175,6 +187,8 @@ func play(path string, o options, loop, fullscreen bool) error {
 	st := &stats{}
 
 	seeks := make(chan seekRequest, 1)
+
+	o.direct = &directMode{}
 
 	go decode(path, o, loop, out, seeks, quit, st)
 

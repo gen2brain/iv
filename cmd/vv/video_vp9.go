@@ -19,6 +19,7 @@ type vp9Source struct {
 	from    time.Duration
 	total   time.Duration
 	shown   *vp9.Picture
+	failed  func() error
 }
 
 func (s *vp9Source) duration() time.Duration { return s.total }
@@ -57,9 +58,40 @@ func (s *vp9Source) close() {
 	s.f.Close()
 }
 
+func newVP9Source(f *os.File, t track, total time.Duration, o options) (source, bool, error) {
+	soft := &vp9Source{f: f, track: t, threads: o.threads, total: total}
+	if err := soft.seek(0); err != nil {
+		return nil, true, err
+	}
+
+	if o.hwdec {
+		s, err := newAccelVP9(f, t, total, soft, o.direct)
+		if err == nil {
+			return s, true, nil
+		}
+
+		if !o.quiet {
+			fmt.Fprintf(os.Stderr, "%v, decoding in software\n", err)
+		}
+	}
+
+	return soft, true, nil
+}
+
 func (s *vp9Source) next() (*picture, time.Duration, error) {
 	s.release()
 
+	p, at, err := s.nextPicture()
+	if p == nil {
+		return nil, at, err
+	}
+
+	s.shown = p
+
+	return vp9Picture(p), at, nil
+}
+
+func (s *vp9Source) nextPicture() (*vp9.Picture, time.Duration, error) {
 	for s.pos < s.track.Len() {
 		data, _, err := s.track.SampleData(s.pos, s.buf)
 		if err != nil {
@@ -71,6 +103,12 @@ func (s *vp9Source) next() (*picture, time.Duration, error) {
 		s.pos++
 
 		if err := s.d.Send(data); err != nil {
+			if s.failed != nil {
+				if ferr := s.failed(); ferr != nil {
+					return nil, at, ferr
+				}
+			}
+
 			fmt.Fprintf(os.Stderr, "\n%v\n", err)
 
 			continue
@@ -87,9 +125,7 @@ func (s *vp9Source) next() (*picture, time.Duration, error) {
 			continue
 		}
 
-		s.shown = p
-
-		return vp9Picture(p), at, nil
+		return p, at, nil
 	}
 
 	return nil, 0, io.EOF

@@ -119,3 +119,88 @@ func TestToFrameRGBCoded(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectFrame(t *testing.T) {
+	freed, loads := 0, 0
+
+	p := &picture{
+		width: 32, height: 16, cropX: 2, cropY: 4, cropW: 20, cropH: 10, chroma: 1, depth: 8, depthC: 8,
+		color: colorInfo{matrix: 1, fullRange: true}, sarW: 2, sarH: 1, widthC: 16, heightC: 8,
+		release: func() { freed++ },
+		direct:  &iv.Buffer{X: 2, Y: 4},
+	}
+
+	p.load = func(p *picture) error {
+		loads++
+
+		p.y, p.cb, p.cr = make([]uint8, 32*16), make([]uint8, 16*8), make([]uint8, 16*8)
+		p.strideY, p.strideC = 32, 16
+		p.y[4*32+2], p.cb[2*16+1] = 77, 88
+
+		return nil
+	}
+
+	d := &directMode{}
+	f := directFrame(p, "auto", d)
+
+	if f.Buffer != p.direct || f.Rect != image.Rect(0, 0, 20, 10) || f.Matrix != 709 || !f.FullRange || f.Width != 40 || f.Height != 10 || len(f.Y) != 0 {
+		t.Errorf("frame %+v", f)
+	}
+
+	f.Ref()
+	f.Unref()
+
+	if freed != 0 {
+		t.Fatal("freed while held")
+	}
+
+	if err := f.Load(); err != nil || loads != 1 || f.Y[0] != 77 || f.Cb[0] != 88 || f.Rect != image.Rect(0, 0, 20, 10) {
+		t.Errorf("loaded %d times, %v", loads, err)
+	}
+
+	before := d.n.Load()
+	f.OSD = image.NewAlpha(image.Rect(0, 0, 4, 4))
+	f.YCbCr.Y = nil
+
+	if err := f.Load(); err != nil || d.n.Load() != before {
+		t.Errorf("a frame with the OSD counted as refused: %v", err)
+	}
+
+	f.OSD = nil
+
+	out := &frames{pool: make(chan *iv.Frame, 4)}
+	out.recycle(f)
+
+	if freed != 1 || len(out.pool) != 0 {
+		t.Errorf("freed %d times, %d frames pooled", freed, len(out.pool))
+	}
+
+	d.n.Store(0)
+	d.loaded(drmFormatP010)
+
+	if !d.wantEight() || d.n.Load() != 0 {
+		t.Error("first load of P010 did not ask for eight bits")
+	}
+
+	d.loaded(drmFormatP010)
+
+	if d.n.Load() != 1 {
+		t.Error("second load of P010 not counted")
+	}
+
+	d.n.Store(0)
+
+	for range maxLoads {
+		if !d.on() {
+			t.Error("off too soon")
+		}
+
+		d.loaded(0)
+	}
+
+	d.n.Store(maxLoads)
+
+	if d.on() || (*directMode)(nil).on() || (*directMode)(nil).wantEight() {
+		t.Error("still on")
+	}
+}

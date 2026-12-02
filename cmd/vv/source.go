@@ -39,7 +39,7 @@ func (t configTrack) SampleData(i int, buf []byte) ([]byte, []byte, error) {
 	return data, t.config, err
 }
 
-func aviSource(f *os.File, file *avi.File, threads int) (source, bool, error) {
+func aviSource(f *os.File, file *avi.File, o options) (source, bool, error) {
 	v := file.Video()
 	if v == nil || v.Video == nil || v.Len() == 0 {
 		return nil, true, errors.New("no video stream")
@@ -49,7 +49,7 @@ func aviSource(f *os.File, file *avi.File, threads int) (source, bool, error) {
 	total := v.Time(int64(v.Start) + int64(v.Len()))
 
 	if avcFourCC(cc) || avcFourCC(v.Handler) {
-		return avcSource(f, v, total, threads)
+		return avcSource(f, v, total, o)
 	}
 
 	if !mpeg4FourCC(cc) && !mpeg4FourCC(v.Handler) {
@@ -92,7 +92,7 @@ func lastTime(s avc.Samples) time.Duration {
 	return end
 }
 
-func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
+func openContainer(f *os.File, size int64, o options) (source, bool, error) {
 	if file, err := mp4.Open(f, size); err == nil {
 		for _, t := range file.Tracks {
 			if t.Handler != "vide" || t.Len() == 0 || len(t.Entries) == 0 {
@@ -104,15 +104,13 @@ func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
 
 			switch e := &t.Entries[0]; {
 			case (e.Codec == "avc1" || e.Codec == "avc3") && e.ConfigType == "avcC":
-				return avcSource(f, t, total, threads)
+				return avcSource(f, t, total, o)
 			case (e.Codec == "hvc1" || e.Codec == "hev1") && e.ConfigType == "hvcC":
-				return newHEVCSource(f, t, total, threads)
+				return newHEVCSource(f, t, total, o)
 			case e.Codec == "vp09":
-				s := &vp9Source{f: f, track: t, threads: threads, total: total}
-
-				return s, true, s.seek(0)
+				return newVP9Source(f, t, total, o)
 			case e.Codec == "av01":
-				s := &av1Source{f: f, track: t, threads: threads, total: total}
+				s := &av1Source{f: f, track: t, threads: o.threads, total: total}
 
 				return s, true, s.seek(0)
 			case e.Codec == "mp4v" && e.ConfigType == "esds":
@@ -128,7 +126,7 @@ func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
 	}
 
 	if file, err := flv.Open(f, size); err == nil {
-		return flvSource(f, file, threads)
+		return flvSource(f, file, o)
 	} else if flvHeader(f) {
 		return nil, true, err
 	}
@@ -136,7 +134,7 @@ func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
 	file, err := mkv.Open(f, size)
 	if err != nil {
 		if af, err := avi.Open(f, size); err == nil {
-			return aviSource(f, af, threads)
+			return aviSource(f, af, o)
 		}
 
 		if file, err := ivf.Open(f, size); err == nil {
@@ -144,16 +142,14 @@ func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
 
 			switch file.FourCC {
 			case "AV01":
-				s := &av1Source{f: f, track: t, threads: threads, total: lastTime(t)}
+				s := &av1Source{f: f, track: t, threads: o.threads, total: lastTime(t)}
 
 				return s, true, s.seek(0)
 			case "VP90":
-				s := &vp9Source{f: f, track: t, threads: threads, total: lastTime(t)}
-
-				return s, true, s.seek(0)
+				return newVP9Source(f, t, lastTime(t), o)
 			}
 
-			s := &vp8Source{f: f, track: t, threads: threads, total: lastTime(t)}
+			s := &vp8Source{f: f, track: t, threads: o.threads, total: lastTime(t)}
 
 			return s, true, s.seek(0)
 		}
@@ -172,19 +168,17 @@ func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
 
 		switch t.Codec {
 		case "V_MPEG4/ISO/AVC":
-			return avcSource(f, t, max(file.Duration, lastTime(t)), threads)
+			return avcSource(f, t, max(file.Duration, lastTime(t)), o)
 		case "V_MPEGH/ISO/HEVC":
-			return newHEVCSource(f, t, max(file.Duration, lastTime(t)), threads)
+			return newHEVCSource(f, t, max(file.Duration, lastTime(t)), o)
 		case "V_VP8":
-			s := &vp8Source{f: f, track: t, threads: threads, total: max(file.Duration, lastTime(t))}
+			s := &vp8Source{f: f, track: t, threads: o.threads, total: max(file.Duration, lastTime(t))}
 
 			return s, true, s.seek(0)
 		case "V_VP9":
-			s := &vp9Source{f: f, track: t, threads: threads, total: max(file.Duration, lastTime(t))}
-
-			return s, true, s.seek(0)
+			return newVP9Source(f, t, max(file.Duration, lastTime(t)), o)
 		case "V_AV1":
-			s := &av1Source{f: f, track: t, threads: threads, total: max(file.Duration, lastTime(t))}
+			s := &av1Source{f: f, track: t, threads: o.threads, total: max(file.Duration, lastTime(t))}
 
 			return s, true, s.seek(0)
 		case "V_MPEG4/ISO/SP", "V_MPEG4/ISO/ASP", "V_MPEG4/ISO/AP":
@@ -199,7 +193,7 @@ func openContainer(f *os.File, size int64, threads int) (source, bool, error) {
 	return nil, true, errors.New("no H.264, HEVC, VP8, VP9, AV1 or MPEG-4 video track")
 }
 
-func flvSource(f *os.File, file *flv.File, threads int) (source, bool, error) {
+func flvSource(f *os.File, file *flv.File, o options) (source, bool, error) {
 	t := file.Video()
 	if t.Len() == 0 {
 		return nil, true, errors.New("no video track")
@@ -209,19 +203,17 @@ func flvSource(f *os.File, file *flv.File, threads int) (source, bool, error) {
 
 	switch {
 	case t.CodecID == flv.VideoAVC || t.FourCC == "avc1":
-		return avcSource(f, t, total, threads)
+		return avcSource(f, t, total, o)
 	case t.CodecID == flv.VideoHEVC || t.FourCC == "hvc1":
-		return newHEVCSource(f, t, total, threads)
+		return newHEVCSource(f, t, total, o)
 	case t.FourCC == "vp08":
-		s := &vp8Source{f: f, track: t, threads: threads, total: total}
+		s := &vp8Source{f: f, track: t, threads: o.threads, total: total}
 
 		return s, true, s.seek(0)
 	case t.FourCC == "vp09":
-		s := &vp9Source{f: f, track: t, threads: threads, total: total}
-
-		return s, true, s.seek(0)
+		return newVP9Source(f, t, total, o)
 	case t.FourCC == "av01":
-		s := &av1Source{f: f, track: t, threads: threads, total: total}
+		s := &av1Source{f: f, track: t, threads: o.threads, total: total}
 
 		return s, true, s.seek(0)
 	}
@@ -252,7 +244,7 @@ func open(path string, o options) (source, error) {
 		}
 
 		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {
-			if src, ok, err := openContainer(f, st.Size(), o.threads); ok {
+			if src, ok, err := openContainer(f, st.Size(), o); ok {
 				if err != nil {
 					f.Close()
 

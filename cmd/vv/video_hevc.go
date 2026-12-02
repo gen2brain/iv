@@ -68,16 +68,29 @@ func hevcPicture(p *hevc.Picture) *picture {
 	}
 }
 
-func newHEVCSource(f *os.File, t hevc.Samples, total time.Duration, threads int) (source, bool, error) {
+func newHEVCSource(f *os.File, t hevc.Samples, total time.Duration, o options) (source, bool, error) {
 	v, err := hevc.NewVideo(t)
 	if err != nil {
 		return nil, true, err
 	}
 
-	v.Decoder.Threads(threadsFor(threads))
-	v.Decoder.FrameThreads(frameThreads(threads))
+	v.Decoder.Threads(threadsFor(o.threads))
+	v.Decoder.FrameThreads(frameThreads(o.threads))
 
-	return &hevcSource{f: f, v: v, total: total}, true, nil
+	soft := &hevcSource{f: f, v: v, total: total}
+
+	if o.hwdec {
+		s, err := newAccelHEVC(t, total, soft, o.direct)
+		if err == nil {
+			return s, true, nil
+		}
+
+		if !o.quiet {
+			fmt.Fprintf(os.Stderr, "%v, decoding in software\n", err)
+		}
+	}
+
+	return soft, true, nil
 }
 
 func rawHEVC(path string, br *bufio.Reader) bool {

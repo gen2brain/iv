@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -40,7 +41,79 @@ type picture struct {
 	strideY, strideC           int
 	widthC, heightC            int
 	release                    func()
+
+	direct *iv.Buffer
+	load   func(p *picture) error
+	scale  func(p *picture, w, h int) (*iv.Buffer, error)
 }
+
+// directFrame shows the memory of p without copying it; the picture is freed with the last reference.
+func directFrame(p *picture, matrix string, d *directMode) *iv.Frame {
+	f := &iv.Frame{
+		YCbCr:  &image.YCbCr{Rect: image.Rect(0, 0, p.cropW, p.cropH), SubsampleRatio: image.YCbCrSubsampleRatio420},
+		Buffer: p.direct,
+		Matrix: frameMatrix(p, matrix), FullRange: p.color.fullRange,
+	}
+
+	f.Width, f.Height = displaySize(p)
+
+	var refs atomic.Int32
+
+	refs.Store(1)
+
+	f.Ref = func() { refs.Add(1) }
+	f.Unref = func() {
+		if refs.Add(-1) == 0 {
+			p.free()
+		}
+	}
+
+	if p.scale != nil {
+		f.Scale = func(w, h int) (*iv.Buffer, error) { return p.scale(p, w, h) }
+	}
+
+	f.Load = func() error {
+		if f.OSD == nil {
+			d.loaded(p.direct.Format)
+		}
+
+		if err := p.load(p); err != nil {
+			return err
+		}
+
+		f.YCbCr = toFrame(nil, p, matrix).YCbCr
+
+		return nil
+	}
+
+	return f
+}
+
+const maxLoads = 10
+
+// directMode says whether pictures go to the display without a copy, which ends when the display keeps loading them.
+type directMode struct {
+	n     atomic.Int32
+	eight atomic.Bool
+}
+
+const (
+	drmFormatNV12 = 'N' | 'V'<<8 | '1'<<16 | '2'<<24
+	drmFormatP010 = 'P' | '0'<<8 | '1'<<16 | '0'<<24
+)
+
+func (d *directMode) on() bool { return d != nil && d.n.Load() < maxLoads }
+
+// loaded counts a picture the display could not take; the first of more than eight bits asks for eight bits instead.
+func (d *directMode) loaded(format uint32) {
+	if format == drmFormatP010 && !d.eight.Swap(true) {
+		return
+	}
+
+	d.n.Add(1)
+}
+
+func (d *directMode) wantEight() bool { return d != nil && d.eight.Load() }
 
 func avcPicture(p *avc.Picture) *picture {
 	return &picture{
