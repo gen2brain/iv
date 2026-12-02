@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gen2brain/gav1d/av1"
 	"github.com/gen2brain/h264/avc"
 	"github.com/gen2brain/h265/hevc"
 	"github.com/gen2brain/hwdec"
@@ -342,6 +343,71 @@ func newAccelVP9(f *os.File, t track, total time.Duration, soft source, direct *
 
 	return newAccelSource(vp9Accel{s}, a, total, soft, direct), nil
 }
+
+func newAccelAV1(f *os.File, t track, total time.Duration, soft source, direct *directMode) (*accelSource, error) {
+	a, err := newAccelerator(hwdec.Config{Codec: hwdec.AV1, Width: 1280, Height: 720})
+	if err != nil {
+		return nil, err
+	}
+
+	s := &av1Source{f: f, track: t, total: total, d: &av1.Decoder{Threads: 1, FrameThreads: 1, Accel: av1Accelerator{a}}, failed: func() error { return a.err }}
+	if err := s.seek(0); err != nil {
+		return nil, err
+	}
+
+	return newAccelSource(av1Accel{s}, a, total, soft, direct), nil
+}
+
+type av1Accelerator struct{ *accelerator }
+
+func (a av1Accelerator) NewSurface(f av1.AccelFormat) (any, error) {
+	layout := 0
+
+	switch f.Layout {
+	case av1.LayoutI420:
+		layout = 420
+	case av1.LayoutI422:
+		layout = 422
+	case av1.LayoutI444:
+		layout = 444
+	default:
+		return nil, a.fail(hwdec.ErrUnsupported)
+	}
+
+	return a.surface(hwdec.Config{Codec: hwdec.AV1, Width: f.Width, Height: f.Height, Depth: f.BitDepth, Layout: layout, Surfaces: 2*(8+1) + accelHolds})
+}
+
+func (a av1Accelerator) Decode(f *av1.AccelFrame) error {
+	q := &hwdec.AV1Picture{Data: f.Data, Params: hwdec.AV1Params(f.Params), Tiles: make([]hwdec.AV1Tile, len(f.Tiles))}
+	q.Surface, _ = f.Surface.(hwdec.Surface)
+	q.Display, _ = f.Display.(hwdec.Surface)
+
+	for i, r := range f.Refs {
+		q.Refs[i], _ = r.(hwdec.Surface)
+	}
+
+	for i, t := range f.Tiles {
+		q.Tiles[i] = hwdec.AV1Tile(t)
+	}
+
+	return a.fail(a.d.DecodeAV1(q))
+}
+
+type av1Accel struct{ s *av1Source }
+
+func (a av1Accel) next() (*picture, any, time.Duration, error) {
+	p, at, err := a.s.nextPicture()
+	if p == nil {
+		return nil, nil, at, err
+	}
+
+	q := av1Picture(p)
+	q.release = p.Release
+
+	return q, p.Surface, at, nil
+}
+
+func (a av1Accel) seek(at time.Duration) error { return a.s.seek(at) }
 
 type vp9Accelerator struct{ *accelerator }
 

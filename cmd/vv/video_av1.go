@@ -23,6 +23,27 @@ type av1Source struct {
 	base    int
 	queued  int
 	shown   *av1.Picture
+	failed  func() error
+}
+
+func newAV1Source(f *os.File, t track, total time.Duration, o options) (source, bool, error) {
+	soft := &av1Source{f: f, track: t, threads: o.threads, total: total}
+	if err := soft.seek(0); err != nil {
+		return nil, true, err
+	}
+
+	if o.hwdec {
+		s, err := newAccelAV1(f, t, total, soft, o.direct)
+		if err == nil {
+			return s, true, nil
+		}
+
+		if !o.quiet {
+			fmt.Fprintf(os.Stderr, "%v, decoding in software\n", err)
+		}
+	}
+
+	return soft, true, nil
 }
 
 func (s *av1Source) duration() time.Duration { return s.total }
@@ -92,6 +113,12 @@ func (s *av1Source) send() error {
 	s.queued++
 
 	if err := s.d.Send(data); err != nil {
+		if s.failed != nil {
+			if ferr := s.failed(); ferr != nil {
+				return ferr
+			}
+		}
+
 		fmt.Fprintf(os.Stderr, "\n%v\n", err)
 	}
 
@@ -101,6 +128,17 @@ func (s *av1Source) send() error {
 func (s *av1Source) next() (*picture, time.Duration, error) {
 	s.release()
 
+	p, at, err := s.nextPicture()
+	if p == nil {
+		return nil, at, err
+	}
+
+	s.shown = p
+
+	return av1Picture(p), at, nil
+}
+
+func (s *av1Source) nextPicture() (*av1.Picture, time.Duration, error) {
 	for {
 		for s.pos < s.track.Len() && s.queued <= s.depth() {
 			if err := s.send(); err != nil {
@@ -138,9 +176,7 @@ func (s *av1Source) next() (*picture, time.Duration, error) {
 			continue
 		}
 
-		s.shown = p
-
-		return av1Picture(p), s.times[i], nil
+		return p, s.times[i], nil
 	}
 }
 

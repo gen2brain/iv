@@ -609,6 +609,8 @@ func (f *fakeSlices) Reset() error { return nil }
 
 func (f *fakeSlices) DecodeVP9(*hwdec.VP9Picture) error { return hwdec.ErrUnsupported }
 
+func (f *fakeSlices) DecodeAV1(*hwdec.AV1Picture) error { return hwdec.ErrUnsupported }
+
 func (f *fakeSlices) Close() error {
 	f.closed = true
 

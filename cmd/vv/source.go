@@ -110,9 +110,7 @@ func openContainer(f *os.File, size int64, o options) (source, bool, error) {
 			case e.Codec == "vp09":
 				return newVP9Source(f, t, total, o)
 			case e.Codec == "av01":
-				s := &av1Source{f: f, track: t, threads: o.threads, total: total}
-
-				return s, true, s.seek(0)
+				return newAV1Source(f, t, total, o)
 			case e.Codec == "mp4v" && e.ConfigType == "esds":
 				if ot, dsi := esdsInfo(e.Config); ot == 0x20 {
 					return newMPEG4Source(f, configTrack{t, dsi}, "", total)
@@ -142,9 +140,7 @@ func openContainer(f *os.File, size int64, o options) (source, bool, error) {
 
 			switch file.FourCC {
 			case "AV01":
-				s := &av1Source{f: f, track: t, threads: o.threads, total: lastTime(t)}
-
-				return s, true, s.seek(0)
+				return newAV1Source(f, t, lastTime(t), o)
 			case "VP90":
 				return newVP9Source(f, t, lastTime(t), o)
 			}
@@ -178,9 +174,7 @@ func openContainer(f *os.File, size int64, o options) (source, bool, error) {
 		case "V_VP9":
 			return newVP9Source(f, t, max(file.Duration, lastTime(t)), o)
 		case "V_AV1":
-			s := &av1Source{f: f, track: t, threads: o.threads, total: max(file.Duration, lastTime(t))}
-
-			return s, true, s.seek(0)
+			return newAV1Source(f, t, max(file.Duration, lastTime(t)), o)
 		case "V_MPEG4/ISO/SP", "V_MPEG4/ISO/ASP", "V_MPEG4/ISO/AP":
 			return newMPEG4Source(f, t, "", max(file.Duration, lastTime(t)))
 		case "V_MS/VFW/FOURCC":
@@ -213,9 +207,7 @@ func flvSource(f *os.File, file *flv.File, o options) (source, bool, error) {
 	case t.FourCC == "vp09":
 		return newVP9Source(f, t, total, o)
 	case t.FourCC == "av01":
-		s := &av1Source{f: f, track: t, threads: o.threads, total: total}
-
-		return s, true, s.seek(0)
+		return newAV1Source(f, t, total, o)
 	}
 
 	if t.FourCC != "" {
