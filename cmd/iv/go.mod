@@ -10,13 +10,13 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/fvbommel/sortorder v1.2.1
 	github.com/gen2brain/folio v0.3.1
-	github.com/gen2brain/gav1d v0.2.10
-	github.com/gen2brain/h265 v0.2.7
-	github.com/gen2brain/iv v0.6.2-0.20261130132715-cc3abd2f074f
+	github.com/gen2brain/gav1d v0.4.1
+	github.com/gen2brain/h265 v0.3.2
+	github.com/gen2brain/iv v0.6.3-0.20261202203607-17ac148327c2
 	github.com/gen2brain/jpegn v0.7.2
 	github.com/gen2brain/jxl v0.2.2
 	github.com/gen2brain/pngn v0.1.3
-	github.com/gen2brain/vpx v0.2.3
+	github.com/gen2brain/vpx v0.4.1
 	github.com/jbuchbinder/gopnm v0.0.0-20251119211316-bb594e0d2e34
 	github.com/jsummers/gobmp v0.0.0-20230614200233-a9de23ed2e25
 	github.com/mdouchement/hdr v0.2.5
@@ -35,8 +35,8 @@ require (
 	github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/gen2brain/shm v0.2.2 // indirect
-	github.com/gen2brain/wl v0.5.26 // indirect
-	github.com/gen2brain/wl-protocols v0.5.49 // indirect
+	github.com/gen2brain/wl v0.6.26 // indirect
+	github.com/gen2brain/wl-protocols v0.6.49 // indirect
 	github.com/gopherjs/gopherjs v1.21.0 // indirect
 	github.com/holoplot/go-evdev v0.0.0-20260909133534-d873ed210bda // indirect
 	github.com/jezek/xgb v1.3.1 // indirect
